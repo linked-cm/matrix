@@ -35,6 +35,8 @@
     "./src/shapes/index.ts",
     "./src/shapes/*.ts",
     "./src/ontologies/index.ts",
+    "lib/esm/index.js",
+    "lib/esm/package.js",
     "lib/esm/shapes/index.js",
     "lib/esm/shapes/*.js",
     "lib/esm/ontologies/index.js"
