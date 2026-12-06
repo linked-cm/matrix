@@ -4,11 +4,14 @@
 @prefix sh: <http://www.w3.org/ns/shacl#> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 @prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix vann: <http://purl.org/vocab/vann/> .
 
 matrix:
     a owl:Ontology ;
     dcterms:description "How a LINKED application's graph mirrors Matrix state: a subject's Matrix identity and the binding between a host entity and its Matrix room."@en ;
-    dcterms:title "Linked Matrix bridge"@en .
+    dcterms:title "Linked Matrix bridge"@en ;
+    vann:preferredNamespacePrefix "matrix" ;
+    vann:preferredNamespaceUri "https://linked.cm/ont/matrix/" .
 
 matrix:MatrixIdentity
     a owl:Class ;
