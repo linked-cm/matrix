@@ -265,17 +265,22 @@ identity spine, never a database.
 
 ## Ontology
 
-The package owns the ontology namespace `https://linked.cm/ont/matrix/` (prefix `matrix`),
-declared in `src/data/matrix.ttl`, the only source of terms. `linked generate-ontology` writes the
-accessor modules from it (`package.json` `"linkedOntologies"`), and `linked build` fails when they
-are stale. Import the terms as a namespace:
+The package owns the ontology namespace `https://linked.cm/ont/matrix/` (suggested prefix
+`matrix`), declared in `src/data/matrix.ttl`, the only source of terms. `linked generate-ontology`
+writes the terms module and `src/ontologies/index.ts` from it (`package.json` `"linkedOntologies"`),
+and `linked build` fails when they are stale. The package entry imports the index, which registers
+the ontology and its data with `registerOntologies`. Import the terms as a namespace:
 
 ```ts
 import * as matrix from '@linked.cm/matrix/ontologies/matrix';
-import { ns, loadData } from '@linked.cm/matrix/ontologies/matrix.data';
+import { createNameSpace } from '@_linked/core/utils/NameSpace';
 
 matrix.roomId; // {id: 'https://linked.cm/ont/matrix/roomId'}
+const ns = createNameSpace('https://linked.cm/ont/matrix/'); // ns('roomId') — any term, listed or not
 ```
+
+The package registers no prefix. An app that writes `matrix:` names lists the prefix in its
+`linked.app.json` (`linked prefixes` adds the suggested one).
 
 Data stored under any other namespace (an app's own Matrix predicates, or this package's
 `https://id.linked.cm/matrix/` before 1.0) is invisible until the app rewrites it to this one;
