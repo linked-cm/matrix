@@ -10,7 +10,7 @@ const registration = linkedPackage(matrixPackageName, {
 
 export const {
   getPackageShape,
-  linkedOntology,
+  registerOntologies,
   linkedShape,
   linkedUtil,
   packageExports,

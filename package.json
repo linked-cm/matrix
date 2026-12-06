@@ -34,12 +34,10 @@
     "./src/index.ts",
     "./src/shapes/index.ts",
     "./src/shapes/*.ts",
-    "./src/ontologies/*.data.ts",
-    "./src/ontologies/*.register.ts",
+    "./src/ontologies/index.ts",
     "lib/esm/shapes/index.js",
     "lib/esm/shapes/*.js",
-    "lib/esm/ontologies/*.data.js",
-    "lib/esm/ontologies/*.register.js"
+    "lib/esm/ontologies/index.js"
   ],
   "publishConfig": {
     "access": "public"
@@ -88,9 +86,9 @@
     }
   },
   "dependencies": {
-    "@_linked/core": "^2.46.0",
-    "@_linked/xsd": "^1.4.4",
-    "@linked.cm/messaging": "^0.3.0"
+    "@_linked/core": "^3.0.0",
+    "@_linked/xsd": "^2.0.0",
+    "@linked.cm/messaging": "^0.4.0"
   },
   "peerDependencies": {
     "matrix-js-sdk": ">=42.0.0",
@@ -105,7 +103,7 @@
     }
   },
   "devDependencies": {
-    "@_linked/cli": "^1.61.0",
+    "@_linked/cli": "2.0.1",
     "@changesets/changelog-github": "^1.0.0",
     "@changesets/cli": "^3.0.0",
     "@types/node": "^20.12.7",

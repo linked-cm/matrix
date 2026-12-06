@@ -6,6 +6,6 @@
  * It has no exports. It registers the ontology first, as the package entry does,
  * so an app that imports only this module still has the package's ontology data.
  */
-import '../ontologies/matrix.register.js';
+import '../ontologies/index.js';
 import './MatrixIdentity.js';
 import './MatrixRoomBinding.js';
