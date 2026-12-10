@@ -10,7 +10,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { localpartForWebId, mxidForWebId } from '../mxid.js';
+import { matrixLocalpartFor, type MatrixIdDerivationConfig } from './mxid.js';
 
 export interface MatrixIdentity {
   webId: string;
@@ -21,7 +21,7 @@ export interface MatrixIdentity {
 }
 
 /** Everything the bridge needs that is not a Matrix protocol fact. */
-export interface MatrixBridgeConfig {
+export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
   /** Homeserver domain — the part after the colon in an MXID. */
   serverName: string;
   /** Account-data type storing the subject's WebID on the Matrix account. */
@@ -119,8 +119,10 @@ export async function ensureMatrixSession(
       `Matrix bridge is not configured (no as_token in env or ${registrationPath}) — run the bootstrap script.`,
     );
   }
-  const localpart = await localpartForWebId(webId);
-  const mxid = await mxidForWebId(webId, config.serverName);
+  // Configured derivation: `keyed` mode throws here, before any homeserver
+  // call, when the key is missing or short.
+  const localpart = await matrixLocalpartFor(webId, config);
+  const mxid = `@${localpart}:${config.serverName}`;
 
   let session = await hs(
     '/register',

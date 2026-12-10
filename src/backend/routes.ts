@@ -13,6 +13,7 @@ import {
   type MatrixIdentity,
 } from './identity.js';
 import type { MatrixEnforcementSession } from '../enforcement.js';
+import { assertMatrixIdDerivation } from './mxid.js';
 
 /** Enough of an incoming request for the session route. Only `body` is read. */
 export interface MatrixSessionRequest {
@@ -77,6 +78,8 @@ export interface MatrixSessionHandlerOptions {
   webIdAccountDataType?: string;
   registrationPath?: string;
   recordIdentity?: MatrixBridgeConfig['recordIdentity'];
+  idDerivation?: MatrixBridgeConfig['idDerivation'];
+  idKey?: MatrixBridgeConfig['idKey'];
   /**
    * Mandatory relay enforcement. The session is refused unless `assertActive`
    * confirms that the relay route and room-locking infrastructure are healthy.
@@ -96,6 +99,9 @@ export interface MatrixRouteServer {
 
 const MISSING_RESOLVER =
   'createMatrixSessionHandler requires resolveWebId — read the WebID from the verified server session. A body webId is never accepted.';
+
+const MIXED_DERIVATION =
+  'createMatrixSessionHandler: idDerivation and idKey must be set inside `config` when `config` is given — flat idDerivation/idKey next to `config` would be ignored.';
 
 const MISSING_BRIDGE =
   'createMatrixSessionHandler requires ensureSession or a MatrixBridgeConfig with serverName.';
@@ -118,6 +124,9 @@ function bridgeConfigOf(
     config.registrationPath = options.registrationPath;
   if (options.recordIdentity !== undefined)
     config.recordIdentity = options.recordIdentity;
+  if (options.idDerivation !== undefined)
+    config.idDerivation = options.idDerivation;
+  if (options.idKey !== undefined) config.idKey = options.idKey;
   return config;
 }
 
@@ -176,8 +185,27 @@ export function createMatrixSessionHandler(
     typeof options.ensureSession === 'function'
       ? options.ensureSession
       : undefined;
+  // Flat derivation options next to `config` would be silently dropped (and a
+  // keyed deployment would register public ids), so refuse the mix.
+  if (
+    options.config !== undefined &&
+    (options.idDerivation !== undefined || options.idKey !== undefined)
+  ) {
+    throw new Error(MIXED_DERIVATION);
+  }
   const config = injected ? undefined : bridgeConfigOf(options);
   if (!injected && !config) throw new Error(MISSING_BRIDGE);
+  // Refuse to start in `keyed` mode without a valid key, whether or not
+  // `ensureSession` is injected. An injected wrapper may close over a config
+  // this handler never sees; the host validates that one with
+  // `assertMatrixIdDerivation` at startup.
+  assertMatrixIdDerivation(
+    config ??
+      options.config ?? {
+        idDerivation: options.idDerivation,
+        idKey: options.idKey,
+      }
+  );
   if (options.enforcement) {
     const enforcement = options.enforcement;
     if (

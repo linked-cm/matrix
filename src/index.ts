@@ -20,6 +20,7 @@ export {
   DEFAULT_MATRIX_NAMESPACE,
   pollTypesFor,
   resolveMatrixNamespace,
+  type MatrixIdDerivation,
   type MatrixNamespaceConfig,
 } from './config.js';
 
