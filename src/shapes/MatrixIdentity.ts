@@ -3,7 +3,8 @@ import { literalProperty, objectProperty } from '@_linked/core/shapes/SHACL';
 import * as mx from '../ontologies/matrix.js';
 import { linkedShape } from '../package.js';
 
-// Subject ↔ MXID mirror. The MXID is a one-way hash of the WebID, so reverse
+// Subject ↔ MXID mirror. The MXID is a one-way derivation of the WebID (SHA-256,
+// or HMAC-SHA256 under a server key in `keyed` mode), so reverse
 // resolution (which safety audits need: room member → subject → policy band)
 // is impossible without this graph record. Written at session issuance; carries
 // no PII beyond the already-addressable subject IRI.

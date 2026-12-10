@@ -30,6 +30,14 @@ export interface MatrixNamespaceConfig {
   botUserIds: readonly string[];
 }
 
+/**
+ * How subject MXIDs are derived from WebIDs. `public` (default): SHA-256,
+ * computable by anyone who knows the WebID. `keyed`: HMAC-SHA256 with a
+ * server-held key, so only the server can derive them. Set on the backend
+ * `MatrixBridgeConfig`; the key never belongs in this client-side config.
+ */
+export type MatrixIdDerivation = 'public' | 'keyed';
+
 export const DEFAULT_MATRIX_NAMESPACE: Omit<
   MatrixNamespaceConfig,
   'serverName'

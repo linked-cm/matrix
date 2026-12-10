@@ -19,10 +19,10 @@ npm install @linked.cm/matrix matrix-js-sdk
 
 ## Entry points
 
-- `@linked.cm/matrix` — shapes, ontology, namespace config, MXID derivation, and the pure projection
+- `@linked.cm/matrix` — shapes, ontology, namespace config, public-mode MXID derivation, and the pure projection
 - `@linked.cm/matrix/client` — the `matrix-js-sdk` transport implementing `Messaging`
 - `@linked.cm/matrix/react` — the connect/retry lifecycle hook
-- `@linked.cm/matrix/backend` — **server-only**: the appservice-mediated identity bridge
+- `@linked.cm/matrix/backend` — **server-only**: the appservice-mediated identity bridge and keyed MXID derivation
 
 ## Nothing here is branded
 
@@ -84,16 +84,18 @@ someone is signed in and when that person changes. Only `name` is sent.
 
 ## Identity
 
-The Matrix localpart is a stable, opaque, non-PII derivation of the subject's
-WebID: `@p_<26 chars base32(sha256(webId))>:<server name>`. It is deterministic,
-so app, appservice, and tests derive the same MXID with no lookup table.
+The Matrix localpart is a stable, opaque, non-PII derivation of the canonical
+WebID (trailing slashes and surrounding whitespace removed):
+`@p_<26 chars base32(digest)>:<server name>`. Both derivation modes use the same
+`p_` prefix, alphabet, and length, so `isSubjectMxid` and the appservice
+namespace `@p_.*` hold for both.
 
-Because a hash is one-way, reverse resolution (room member → subject, which
-safety audits need) requires a graph record — that is what `MatrixIdentityShape`
-is for. `MatrixRoomBindingShape` records which room realizes which host entity,
-along with the tier, audience, and encryption stamped at provisioning, so an
-audit can reconstruct a room's audience from durable data rather than live room
-state.
+Because the derivation is one-way, reverse resolution (room member → subject,
+which safety audits need) requires a graph record — that is what
+`MatrixIdentityShape` is for. `MatrixRoomBindingShape` records which room
+realizes which host entity, along with the tier, audience, and encryption
+stamped at provisioning, so an audit can reconstruct a room's audience from
+durable data rather than live room state.
 
 A verified host session yields a Matrix session with no second credential: the
 backend holds the appservice `as_token` and registers-or-logs-in the caller's
@@ -116,6 +118,61 @@ const identity = await ensureMatrixSession(webId, {
   registrationPath: 'infra/matrix/appservice.yaml',
   recordIdentity: (webId, mxid) => mirrorIntoGraph(webId, mxid),
 });
+```
+
+### ID derivation
+
+`idDerivation` on the backend bridge config chooses how the digest is computed:
+
+- `idDerivation: 'public'` (default) — digest is SHA-256 of the canonical WebID.
+  This is unchanged from earlier releases. Anyone who knows a WebID can compute
+  its MXID, so the app, appservice, browser, and tests derive the same MXID with
+  no lookup. Use it where people's chat ids may be derivable. The root exports
+  `localpartForWebId` and `mxidForWebId` are this mode only.
+- `idDerivation: 'keyed'` — digest is HMAC-SHA256 with a server-held key. Use it
+  where the WebID to Matrix account link must not be computable. Only the server
+  derives ids, using `matrixMxidFor(webId, config)` or
+  `matrixLocalpartFor(webId, config)` from `@linked.cm/matrix/backend`. Clients
+  get their own MXID from the session route (`fetchMatrixSession`) and resolve
+  other people's through the server or through the `MatrixIdentityShape` mapping
+  the app chooses to publish, so findability becomes something the person
+  chooses.
+
+In `keyed` mode, supply the key as `idKey` in the backend bridge config or in
+the `MATRIX_ID_KEY` environment variable. It must be at least 32 bytes (a string
+counts its UTF-8 bytes, used as is). Generate one with
+`openssl rand -base64 48`. Never put the key in client config or the browser
+bundle.
+
+Without a valid key in `keyed` mode, `createMatrixSessionHandler` refuses to
+construct and `ensureMatrixSession` refuses to run. A host that injects its own
+`ensureSession` calls `assertMatrixIdDerivation(config)` at startup.
+
+Changing the key changes every keyed id. Key rotation is not supported: a
+deployment that changes the key must reseed or migrate its Matrix accounts.
+
+```ts
+// server-only — with MATRIX_ID_KEY set in the environment
+import {
+  createMatrixSessionHandler,
+  matrixMxidFor,
+  type MatrixBridgeConfig,
+} from '@linked.cm/matrix/backend';
+
+const config: MatrixBridgeConfig = {
+  serverName: 'chat.example.org',
+  idDerivation: 'keyed',
+  registrationPath: 'infra/matrix/appservice.yaml',
+  recordIdentity: (webId, mxid) => mirrorIntoGraph(webId, mxid),
+};
+
+const matrixSession = createMatrixSessionHandler({
+  resolveWebId: (req) => readVerifiedWebId(req),
+  config,
+});
+
+// Resolve another person's MXID on the server:
+const otherMxid = await matrixMxidFor(otherWebId, config);
 ```
 
 ## Wiring sessions safely

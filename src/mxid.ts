@@ -1,14 +1,33 @@
 /**
  * WebID ↔ MXID derivation. The Matrix localpart is a STABLE, OPAQUE, NON-PII
- * derivation of the subject's canonical WebID — never a name or an email.
- * Deterministic, so any component (app, appservice, tests) derives the same MXID
- * with no lookup table; the graph still mirrors the mapping for reverse
- * resolution, which hashing alone cannot give you.
+ * derivation of the subject's canonical WebID — never a name or an email. The
+ * graph mirrors the mapping (`MatrixIdentityShape`) for reverse resolution,
+ * which a one-way derivation cannot give you.
  *
- * Shape: `@p_<26 chars base32(sha256(webId))>:<server name>` — 130 bits of the
- * hash, collision-safe at any plausible population, and matching the appservice's
- * exclusive namespace `@p_.*`. WebCrypto keeps this file isomorphic
- * (browser + Node 18+).
+ * Shape: `@p_<26 chars base32(digest)>:<server name>` — 130 bits of the digest,
+ * collision-safe at any plausible population, and matching the appservice's
+ * exclusive namespace `@p_.*`. Both modes share prefix, alphabet and length, so
+ * `isSubjectMxid` and the namespace hold for either.
+ *
+ * Two modes (`idDerivation` on the backend `MatrixBridgeConfig`):
+ *
+ * - `public` (default): digest = SHA-256(canonical WebID). Anyone who knows a
+ *   WebID can compute its MXID, so any component (app, appservice, browser,
+ *   tests) derives the same MXID with no lookup. Use it where people's chat
+ *   ids may be derivable from their WebIDs.
+ * - `keyed`: digest = HMAC-SHA256(server-held key, canonical WebID). Knowing a
+ *   WebID no longer reveals the Matrix account. Only the server holds the key,
+ *   so only the server derives ids; clients take their own MXID from the
+ *   session route and resolve anyone else's through the server or the mapping
+ *   the app chooses to publish. Findability becomes the person's choice.
+ *   Use it where the WebID → MXID link must not be computable.
+ *
+ * Changing the key changes every keyed id. Rotation is not supported: a
+ * deployment that changes the key must reseed or migrate its Matrix accounts.
+ *
+ * WebCrypto keeps this file isomorphic (browser + Node 18+). The keyed function
+ * takes the key as an argument and never reads it from anywhere itself; the
+ * backend (`@linked.cm/matrix/backend`) is what reads and validates the key.
  */
 
 const LOCALPART_PREFIX = 'p_';
@@ -41,14 +60,47 @@ function canonicalWebId(webId: string): string {
   return trimmed.replace(/\/+$/, '');
 }
 
-export async function localpartForWebId(webId: string): Promise<string> {
-  const data = new TextEncoder().encode(canonicalWebId(webId));
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', data);
+function localpartOf(digest: ArrayBuffer): string {
   return `${LOCALPART_PREFIX}${base32(new Uint8Array(digest), LOCALPART_HASH_CHARS)}`;
 }
 
+/** `public` mode localpart: SHA-256 of the canonical WebID. Computable by anyone. */
+export async function localpartForWebId(webId: string): Promise<string> {
+  const data = new TextEncoder().encode(canonicalWebId(webId));
+  return localpartOf(await globalThis.crypto.subtle.digest('SHA-256', data));
+}
+
+/** `public` mode MXID. In `keyed` deployments use the backend's `matrixMxidFor`. */
 export async function mxidForWebId(webId: string, serverName: string): Promise<string> {
   return `@${await localpartForWebId(webId)}:${serverName}`;
+}
+
+/** Minimum `keyed` mode key length, in bytes. */
+export const MIN_ID_KEY_BYTES = 32;
+
+/**
+ * `keyed` mode localpart: HMAC-SHA256(key, canonical WebID). Server-side only —
+ * the key must never reach a browser. Hosts normally call the backend's
+ * `matrixLocalpartFor(webId, config)`, which reads and validates the key.
+ */
+export async function keyedLocalpartForWebId(
+  webId: string,
+  key: Uint8Array,
+): Promise<string> {
+  if (!(key instanceof Uint8Array) || key.byteLength < MIN_ID_KEY_BYTES) {
+    throw new Error(
+      `keyed Matrix id derivation needs a key of at least ${MIN_ID_KEY_BYTES} bytes`,
+    );
+  }
+  const data = new TextEncoder().encode(canonicalWebId(webId));
+  const cryptoKey = await globalThis.crypto.subtle.importKey(
+    'raw',
+    new Uint8Array(key), // a copy backed by a plain ArrayBuffer
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  return localpartOf(await globalThis.crypto.subtle.sign('HMAC', cryptoKey, data));
 }
 
 /** True for MXIDs inside the appservice's exclusive subject namespace. */

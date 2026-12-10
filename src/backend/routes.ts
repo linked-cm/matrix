@@ -13,6 +13,7 @@ import {
   type MatrixIdentity,
 } from './identity.js';
 import type { MatrixEnforcementSession } from '../enforcement.js';
+import { assertMatrixIdDerivation } from './mxid.js';
 
 /** Enough of an incoming request for the session route. Only `body` is read. */
 export interface MatrixSessionRequest {
@@ -77,6 +78,8 @@ export interface MatrixSessionHandlerOptions {
   webIdAccountDataType?: string;
   registrationPath?: string;
   recordIdentity?: MatrixBridgeConfig['recordIdentity'];
+  idDerivation?: MatrixBridgeConfig['idDerivation'];
+  idKey?: MatrixBridgeConfig['idKey'];
   /**
    * Mandatory relay enforcement. The session is refused unless `assertActive`
    * confirms that the relay route and room-locking infrastructure are healthy.
@@ -118,6 +121,9 @@ function bridgeConfigOf(
     config.registrationPath = options.registrationPath;
   if (options.recordIdentity !== undefined)
     config.recordIdentity = options.recordIdentity;
+  if (options.idDerivation !== undefined)
+    config.idDerivation = options.idDerivation;
+  if (options.idKey !== undefined) config.idKey = options.idKey;
   return config;
 }
 
@@ -178,6 +184,10 @@ export function createMatrixSessionHandler(
       : undefined;
   const config = injected ? undefined : bridgeConfigOf(options);
   if (!injected && !config) throw new Error(MISSING_BRIDGE);
+  // Refuse to start in `keyed` mode without a valid key. An injected
+  // `ensureSession` closes over its own config; the host validates that one
+  // with `assertMatrixIdDerivation` at startup.
+  if (config) assertMatrixIdDerivation(config);
   if (options.enforcement) {
     const enforcement = options.enforcement;
     if (

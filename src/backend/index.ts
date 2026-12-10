@@ -9,6 +9,14 @@ export {
 } from './identity.js';
 
 export {
+  assertMatrixIdDerivation,
+  MATRIX_ID_KEY_ENV,
+  matrixLocalpartFor,
+  matrixMxidFor,
+  type MatrixIdDerivationConfig,
+} from './mxid.js';
+
+export {
   createMatrixSessionHandler,
   registerMatrixRoutes,
   type DisplayNameFromRequest,

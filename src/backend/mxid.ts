@@ -1,0 +1,88 @@
+/**
+ * Server-side MXID derivation — SERVER-ONLY. Applies the configured
+ * `idDerivation` (see `src/mxid.ts` for both modes). In `keyed` mode the HMAC
+ * key is read here, from `MatrixBridgeConfig.idKey` or the `MATRIX_ID_KEY`
+ * environment variable, and nowhere else. It never leaves this process: no
+ * response, client config or log carries it.
+ */
+import type { MatrixIdDerivation } from '../config.js';
+import {
+  keyedLocalpartForWebId,
+  localpartForWebId,
+  MIN_ID_KEY_BYTES,
+} from '../mxid.js';
+
+/** Environment variable holding the `keyed` mode key when config has none. */
+export const MATRIX_ID_KEY_ENV = 'MATRIX_ID_KEY';
+
+/** The id derivation settings of a bridge config. */
+export interface MatrixIdDerivationConfig {
+  /** `public` (default) or `keyed`. See `src/mxid.ts`. */
+  idDerivation?: MatrixIdDerivation;
+  /**
+   * `keyed` mode key, at least 32 bytes (a string counts its UTF-8 bytes, used
+   * as is, untrimmed). When absent, `MATRIX_ID_KEY` is read from the
+   * environment. Changing it changes every keyed id; rotation is unsupported.
+   */
+  idKey?: string | Uint8Array;
+}
+
+type ResolvedDerivation =
+  | { mode: 'public' }
+  | { mode: 'keyed'; key: Uint8Array };
+
+function keyBytes(raw: string | Uint8Array | undefined): Uint8Array | null {
+  if (raw instanceof Uint8Array) return raw;
+  if (typeof raw === 'string' && raw.length > 0) return new TextEncoder().encode(raw);
+  return null;
+}
+
+function resolveDerivation(config: MatrixIdDerivationConfig): ResolvedDerivation {
+  const mode = config.idDerivation ?? 'public';
+  if (mode === 'public') return { mode };
+  if (mode !== 'keyed') {
+    throw new Error(
+      `Unknown Matrix idDerivation '${String(mode)}' — expected 'public' or 'keyed'.`,
+    );
+  }
+  const key = keyBytes(config.idKey ?? process.env[MATRIX_ID_KEY_ENV]);
+  if (!key) {
+    throw new Error(
+      `Matrix idDerivation 'keyed' needs a key: set ${MATRIX_ID_KEY_ENV} (or idKey in the bridge config) to at least ${MIN_ID_KEY_BYTES} bytes.`,
+    );
+  }
+  if (key.byteLength < MIN_ID_KEY_BYTES) {
+    throw new Error(
+      `Matrix idDerivation 'keyed' key is too short: ${MATRIX_ID_KEY_ENV} (or idKey) must be at least ${MIN_ID_KEY_BYTES} bytes.`,
+    );
+  }
+  return { mode, key };
+}
+
+/**
+ * Validate the id derivation settings, throwing a clear error when `keyed`
+ * mode has no valid key. Call it at startup; `createMatrixSessionHandler`
+ * calls it at construction when it is given a bridge config.
+ */
+export function assertMatrixIdDerivation(config: MatrixIdDerivationConfig): void {
+  resolveDerivation(config);
+}
+
+/** The subject's Matrix localpart under the configured derivation. */
+export async function matrixLocalpartFor(
+  webId: string,
+  config: MatrixIdDerivationConfig,
+): Promise<string> {
+  const derivation = resolveDerivation(config);
+  return derivation.mode === 'keyed'
+    ? keyedLocalpartForWebId(webId, derivation.key)
+    : localpartForWebId(webId);
+}
+
+/** The subject's MXID under the configured derivation. */
+export async function matrixMxidFor(
+  webId: string,
+  config: MatrixIdDerivationConfig & { serverName: string },
+): Promise<string> {
+  return `@${await matrixLocalpartFor(webId, config)}:${config.serverName}`;
+}
