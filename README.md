@@ -133,22 +133,42 @@ const identity = await ensureMatrixSession(webId, {
   where the WebID to Matrix account link must not be computable. Only the server
   derives ids, using `matrixMxidFor(webId, config)` or
   `matrixLocalpartFor(webId, config)` from `@linked.cm/matrix/backend`. Clients
-  get their own MXID from the session route (`fetchMatrixSession`) and resolve
-  other people's through the server or through the `MatrixIdentityShape` mapping
-  the app chooses to publish, so findability becomes something the person
-  chooses.
+  get their own MXID from the session route (`fetchMatrixSession`). Other
+  people's MXIDs come from scoped server routes, or from a mapping a person has
+  chosen to publish, so findability becomes something the person chooses.
+
+> **Warning — keyed mode is only as private as the mapping.** The
+> `MatrixIdentityShape` mirror (`recordIdentity`) stores exactly the
+> WebID → MXID link the key hides. In `keyed` mode:
+>
+> - the `MatrixIdentity` mirror must be readable only by the person themselves
+>   and the server;
+> - any server lookup from WebID to MXID (`matrixMxidFor` behind a route) must
+>   be authorised and scoped, for example only to people the caller may already
+>   contact.
+>
+> Otherwise anyone can turn the mirror or the route into a WebID → MXID oracle,
+> and keyed mode is undone.
 
 In `keyed` mode, supply the key as `idKey` in the backend bridge config or in
 the `MATRIX_ID_KEY` environment variable. It must be at least 32 bytes (a string
-counts its UTF-8 bytes). A string key with leading or trailing whitespace, such
+counts its UTF-8 bytes) with at least 8 distinct byte values, so `'a'.repeat(32)`
+or an all-spaces key is refused. A hex key needs at least 64 hex characters to
+carry 32 bytes of randomness. A string key with leading or trailing whitespace, such
 as a stray newline from a key file, is refused at startup rather than trimmed; a
 valid key is used exactly as given. Generate one with
-`openssl rand -base64 48`. Never put the key in client config or the browser
+`openssl rand -base64 48` (recommended). Never put the key in client config or the browser
 bundle.
 
 Without a valid key in `keyed` mode, `createMatrixSessionHandler` refuses to
-construct and `ensureMatrixSession` refuses to run. A host that injects its own
-`ensureSession` calls `assertMatrixIdDerivation(config)` at startup.
+construct and `ensureMatrixSession` refuses to run. The handler checks whatever
+derivation settings it is given even when `ensureSession` is injected; a host
+whose injected wrapper closes over its own config also calls
+`assertMatrixIdDerivation(config)` at startup. Set `idDerivation` and `idKey`
+either inside `config` or flat on the handler options, never both: flat values
+next to `config` are refused at construction. If `MATRIX_ID_KEY` (or `idKey`)
+is set while `idDerivation` is not `'keyed'`, ids stay public and one warning
+is logged at startup.
 
 Changing the key changes every keyed id. Key rotation is not supported: a
 deployment that changes the key must reseed or migrate its Matrix accounts.
@@ -173,8 +193,12 @@ const matrixSession = createMatrixSessionHandler({
   config,
 });
 
-// Resolve another person's MXID on the server:
-const otherMxid = await matrixMxidFor(otherWebId, config);
+// Resolve another person's MXID on the server — only for someone the signed-in
+// caller may already contact. Never expose an open WebID → MXID lookup.
+async function mxidForContact(callerWebId: string, otherWebId: string) {
+  if (!(await mayContact(callerWebId, otherWebId))) return null; // host policy
+  return matrixMxidFor(otherWebId, config);
+}
 ```
 
 ## Wiring sessions safely

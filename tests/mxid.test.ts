@@ -13,6 +13,7 @@ import {
 import { ensureMatrixSession } from '../src/backend/identity.js';
 import {
   createMatrixSessionHandler,
+  type MatrixSessionHandlerOptions,
   type MatrixSessionResponse,
 } from '../src/backend/routes.js';
 import {
@@ -26,6 +27,10 @@ import { resolveMatrixNamespace } from '../src/config.js';
 const KEY_A = 'test-key-A-0123456789abcdef0123456789';
 const KEY_B = 'test-key-B-0123456789abcdef0123456789';
 const SERVER_NAME = 'chat.example.org';
+// A real `openssl rand -base64 48` output: a test fixture, not a deployment key.
+const OPENSSL_KEY = 'P/L+sZY4H/visb71HfqKEiuI7gosoUsuD9z0Q75bhwNS9fVo1njwS+s74aAgCCJC';
+const ALICE = 'https://alice.example.org/profile/card#me';
+const ALICE_PUBLIC = 'p_i7sz23zoultabt5xg2mb7t64k4';
 
 const PUBLIC_CASES = [
   [
@@ -211,7 +216,7 @@ describe('keyed mode refuses to start without a valid key', () => {
     expect(() =>
       assertMatrixIdDerivation({
         idDerivation: 'keyed',
-        idKey: 'x'.repeat(32),
+        idKey: 'abcdefgh'.repeat(4),
       }),
     ).not.toThrow();
 
@@ -490,5 +495,151 @@ describe('canonicalization', () => {
     expect(
       keyedLocalparts.every((localpart) => localpart === keyedLocalparts[0]),
     ).toBe(true);
+  });
+});
+
+describe('review fixes', () => {
+  it('refuses flat idDerivation/idKey next to config; flat-only and config-only still derive keyed ids', async () => {
+    vi.stubEnv('MATRIX_ID_KEY', '');
+    const resolveWebId = () => ALICE;
+    for (const flat of [
+      { idDerivation: 'keyed' as const, idKey: KEY_A },
+      { idDerivation: 'keyed' as const },
+      { idKey: KEY_A },
+    ]) {
+      expect(() =>
+        createMatrixSessionHandler({
+          resolveWebId,
+          config: { serverName: SERVER_NAME },
+          ...flat,
+        }),
+      ).toThrow(/inside `config`/);
+    }
+
+    // Controls: each setup registers the keyed localpart, not the public one.
+    const keyed = await matrixLocalpartFor(ALICE, { idDerivation: 'keyed', idKey: KEY_A });
+    vi.stubEnv('MATRIX_AS_TOKEN', 'as-token');
+    const setups: MatrixSessionHandlerOptions[] = [
+      {
+        resolveWebId,
+        serverName: SERVER_NAME,
+        idDerivation: 'keyed',
+        idKey: KEY_A,
+        registrationPath: 'tests/nonexistent-registration-review-flat.yaml',
+      },
+      {
+        resolveWebId,
+        config: {
+          serverName: SERVER_NAME,
+          idDerivation: 'keyed',
+          idKey: KEY_A,
+          registrationPath: 'tests/nonexistent-registration-review-config.yaml',
+        },
+      },
+    ];
+    for (const setup of setups) {
+      const fetchMock = successfulFetchMock();
+      vi.stubGlobal('fetch', fetchMock);
+      const handler = createMatrixSessionHandler(setup);
+      const res = mockRes();
+      await handler({ body: {} }, res);
+      expect(res.statusCode).toBe(200);
+      const registerBody = JSON.parse(String(fetchMock.mock.calls[0]![1]!.body));
+      expect(registerBody.username).toBe(keyed);
+      expect(registerBody.username).not.toBe(ALICE_PUBLIC);
+    }
+  });
+
+  it('warns once when a key is set but the mode is not keyed, without throwing', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      vi.resetModules();
+      vi.stubEnv('MATRIX_ID_KEY', KEY_A);
+      const fresh = await import('../src/backend/mxid.js');
+      expect(() => fresh.assertMatrixIdDerivation({})).not.toThrow();
+      expect(await fresh.matrixLocalpartFor(ALICE, {})).toBe(ALICE_PUBLIC);
+      expect(await fresh.matrixLocalpartFor(ALICE, { idDerivation: 'public' })).toBe(ALICE_PUBLIC);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]![0])).toMatch(/idDerivation is not 'keyed'/);
+      expect(String(warn.mock.calls[0]![0])).not.toContain(KEY_A);
+
+      // Controls: no key in public mode, and a key in keyed mode, stay silent.
+      warn.mockClear();
+      vi.resetModules();
+      vi.stubEnv('MATRIX_ID_KEY', '');
+      const quiet = await import('../src/backend/mxid.js');
+      quiet.assertMatrixIdDerivation({});
+      quiet.assertMatrixIdDerivation({ idDerivation: 'keyed', idKey: KEY_A });
+      vi.stubEnv('MATRIX_ID_KEY', KEY_A);
+      quiet.assertMatrixIdDerivation({ idDerivation: 'keyed' });
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      vi.resetModules();
+    }
+  });
+
+  it('refuses keys with fewer than 8 distinct byte values; a real openssl key is accepted', async () => {
+    vi.stubEnv('MATRIX_ID_KEY', '');
+    for (const weak of [
+      'a'.repeat(32),
+      'abcdefg'.repeat(5), // 35 bytes, 7 distinct
+      new Uint8Array(32),
+      new Uint8Array(32).fill(0x20),
+    ]) {
+      expect(() =>
+        assertMatrixIdDerivation({ idDerivation: 'keyed', idKey: weak }),
+      ).toThrow(/too weak/);
+    }
+    // All spaces as a string is refused too (the whitespace rule fires first).
+    expect(() =>
+      assertMatrixIdDerivation({ idDerivation: 'keyed', idKey: ' '.repeat(32) }),
+    ).toThrow();
+    vi.stubEnv('MATRIX_ID_KEY', 'a'.repeat(32));
+    expect(() => assertMatrixIdDerivation({ idDerivation: 'keyed' })).toThrow(/too weak/);
+
+    // Controls: exactly 8 distinct values, and a real openssl key.
+    vi.stubEnv('MATRIX_ID_KEY', '');
+    expect(() =>
+      assertMatrixIdDerivation({ idDerivation: 'keyed', idKey: 'abcdefgh'.repeat(4) }),
+    ).not.toThrow();
+    expect(() =>
+      assertMatrixIdDerivation({ idDerivation: 'keyed', idKey: OPENSSL_KEY }),
+    ).not.toThrow();
+    expect(
+      await matrixLocalpartFor(ALICE, { idDerivation: 'keyed', idKey: OPENSSL_KEY }),
+    ).toMatch(/^p_[a-z2-7]{26}$/);
+  });
+
+  it('validates the derivation at construction even with an injected ensureSession', () => {
+    vi.stubEnv('MATRIX_ID_KEY', '');
+    const resolveWebId = () => ALICE;
+    const ensureSession = vi.fn();
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId,
+        ensureSession,
+        config: { serverName: SERVER_NAME, idDerivation: 'keyed' },
+      }),
+    ).toThrow(/MATRIX_ID_KEY/);
+    expect(() =>
+      createMatrixSessionHandler({ resolveWebId, ensureSession, idDerivation: 'keyed' }),
+    ).toThrow(/MATRIX_ID_KEY/);
+    expect(() =>
+      createMatrixSessionHandler({ resolveWebId, ensureSession, idDerivation: 'keyed', idKey: 'short' }),
+    ).toThrow(/at least 32 bytes/);
+
+    // Controls.
+    expect(() => createMatrixSessionHandler({ resolveWebId, ensureSession })).not.toThrow();
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId,
+        ensureSession,
+        config: { serverName: SERVER_NAME, idDerivation: 'keyed', idKey: KEY_A },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      createMatrixSessionHandler({ resolveWebId, ensureSession, idDerivation: 'keyed', idKey: KEY_A }),
+    ).not.toThrow();
   });
 });

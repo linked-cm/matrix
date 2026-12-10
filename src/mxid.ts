@@ -64,13 +64,24 @@ function localpartOf(digest: ArrayBuffer): string {
   return `${LOCALPART_PREFIX}${base32(new Uint8Array(digest), LOCALPART_HASH_CHARS)}`;
 }
 
-/** `public` mode localpart: SHA-256 of the canonical WebID. Computable by anyone. */
+/**
+ * `public` mode localpart: SHA-256 of the canonical WebID. Computable by anyone.
+ *
+ * @remarks Public mode only. Do not use it in a `keyed` deployment: it yields
+ * ids that do not exist there and recreates the computable link keyed mode
+ * removes. Use the backend's `matrixLocalpartFor(webId, config)` instead.
+ */
 export async function localpartForWebId(webId: string): Promise<string> {
   const data = new TextEncoder().encode(canonicalWebId(webId));
   return localpartOf(await globalThis.crypto.subtle.digest('SHA-256', data));
 }
 
-/** `public` mode MXID. In `keyed` deployments use the backend's `matrixMxidFor`. */
+/**
+ * `public` mode MXID.
+ *
+ * @remarks Public mode only. Do not use it in a `keyed` deployment; use the
+ * backend's `matrixMxidFor(webId, config)` instead.
+ */
 export async function mxidForWebId(webId: string, serverName: string): Promise<string> {
   return `@${await localpartForWebId(webId)}:${serverName}`;
 }

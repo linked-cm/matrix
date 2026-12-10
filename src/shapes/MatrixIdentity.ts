@@ -8,6 +8,11 @@ import { linkedShape } from '../package.js';
 // resolution (which safety audits need: room member → subject → policy band)
 // is impossible without this graph record. Written at session issuance; carries
 // no PII beyond the already-addressable subject IRI.
+//
+// In `keyed` mode this record IS the WebID→MXID link the key hides: it must be
+// readable only by the subject themselves and the server. Publishing it more
+// widely is the person's choice; an open read (or an unscoped server lookup
+// from WebID to MXID) undoes keyed mode.
 @linkedShape({
   description:
     'Mirror of a subject’s derived Matrix identity. Enables MXID→subject reverse lookup for ' +
