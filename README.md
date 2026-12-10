@@ -140,7 +140,9 @@ const identity = await ensureMatrixSession(webId, {
 
 In `keyed` mode, supply the key as `idKey` in the backend bridge config or in
 the `MATRIX_ID_KEY` environment variable. It must be at least 32 bytes (a string
-counts its UTF-8 bytes, used as is). Generate one with
+counts its UTF-8 bytes). A string key with leading or trailing whitespace, such
+as a stray newline from a key file, is refused at startup rather than trimmed; a
+valid key is used exactly as given. Generate one with
 `openssl rand -base64 48`. Never put the key in client config or the browser
 bundle.
 

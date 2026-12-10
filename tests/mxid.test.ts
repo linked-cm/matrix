@@ -238,6 +238,54 @@ describe('keyed mode refuses to start without a valid key', () => {
     ).toThrow(/idDerivation/);
   });
 
+  it('refuses a string key with leading or trailing whitespace, and uses a clean key as is', async () => {
+    const webId = 'https://alice.example.org/profile/card#me';
+    // Pinned on 10cb949, before the whitespace check existed.
+    const before = 'p_hlx7vhgqvtrzpjny6er5w4dicr';
+    vi.stubEnv('MATRIX_ID_KEY', '');
+
+    for (const bad of [`${KEY_A}\n`, `${KEY_A}\r\n`, ` ${KEY_A}`, `${KEY_A}\t`, `${KEY_A}  `]) {
+      expect(() =>
+        assertMatrixIdDerivation({ idDerivation: 'keyed', idKey: bad }),
+      ).toThrow(/stray newline/);
+      await expect(
+        matrixLocalpartFor(webId, { idDerivation: 'keyed', idKey: bad }),
+      ).rejects.toThrow(/whitespace/);
+    }
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId: () => webId,
+        serverName: SERVER_NAME,
+        idDerivation: 'keyed',
+        idKey: `${KEY_A}\n`,
+      }),
+    ).toThrow(/stray newline/);
+    vi.stubEnv('MATRIX_ID_KEY', `${KEY_A}\n`);
+    expect(() => assertMatrixIdDerivation({ idDerivation: 'keyed' })).toThrow(
+      /stray newline/,
+    );
+
+    // Paired control: the same key without the newline works, unchanged.
+    vi.stubEnv('MATRIX_ID_KEY', KEY_A);
+    expect(() => assertMatrixIdDerivation({ idDerivation: 'keyed' })).not.toThrow();
+    expect(await matrixLocalpartFor(webId, { idDerivation: 'keyed' })).toBe(before);
+    expect(
+      await matrixLocalpartFor(webId, { idDerivation: 'keyed', idKey: KEY_A }),
+    ).toBe(before);
+    // Inner whitespace is part of a valid key, and raw-byte keys are not inspected.
+    expect(() =>
+      assertMatrixIdDerivation({ idDerivation: 'keyed', idKey: `${KEY_A} inner` }),
+    ).not.toThrow();
+    const bytes = new TextEncoder().encode(`${KEY_A}\n`);
+    expect(() =>
+      assertMatrixIdDerivation({ idDerivation: 'keyed', idKey: bytes }),
+    ).not.toThrow();
+    // Public mode never reads the key.
+    expect(
+      await matrixLocalpartFor(webId, { idDerivation: 'public', idKey: `${KEY_A}\n` }),
+    ).toBe('p_i7sz23zoultabt5xg2mb7t64k4');
+  });
+
   it('validates handler configuration at construction', () => {
     vi.stubEnv('MATRIX_ID_KEY', '');
     const resolveWebId = () => 'https://a.example/me';

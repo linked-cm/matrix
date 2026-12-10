@@ -20,9 +20,11 @@ export interface MatrixIdDerivationConfig {
   /** `public` (default) or `keyed`. See `src/mxid.ts`. */
   idDerivation?: MatrixIdDerivation;
   /**
-   * `keyed` mode key, at least 32 bytes (a string counts its UTF-8 bytes, used
-   * as is, untrimmed). When absent, `MATRIX_ID_KEY` is read from the
-   * environment. Changing it changes every keyed id; rotation is unsupported.
+   * `keyed` mode key, at least 32 bytes (a string counts its UTF-8 bytes). A
+   * string key with leading or trailing whitespace is refused, never trimmed;
+   * a valid key is used exactly as given. When absent, `MATRIX_ID_KEY` is read
+   * from the environment. Changing it changes every keyed id; rotation is
+   * unsupported.
    */
   idKey?: string | Uint8Array;
 }
@@ -45,7 +47,15 @@ function resolveDerivation(config: MatrixIdDerivationConfig): ResolvedDerivation
       `Unknown Matrix idDerivation '${String(mode)}' — expected 'public' or 'keyed'.`,
     );
   }
-  const key = keyBytes(config.idKey ?? process.env[MATRIX_ID_KEY_ENV]);
+  const raw = config.idKey ?? process.env[MATRIX_ID_KEY_ENV];
+  // Fail closed rather than trim: trimming would silently derive different ids
+  // from the bytes another deployment hashes. A valid key is used byte for byte.
+  if (typeof raw === 'string' && raw.length > 0 && /^\s|\s$/.test(raw)) {
+    throw new Error(
+      `Matrix idDerivation 'keyed' key has leading or trailing whitespace: ${MATRIX_ID_KEY_ENV} (or idKey) looks like it came from a file with a stray newline. Remove the whitespace; the key is never trimmed.`,
+    );
+  }
+  const key = keyBytes(raw);
   if (!key) {
     throw new Error(
       `Matrix idDerivation 'keyed' needs a key: set ${MATRIX_ID_KEY_ENV} (or idKey in the bridge config) to at least ${MIN_ID_KEY_BYTES} bytes.`,
