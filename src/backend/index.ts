@@ -4,8 +4,11 @@ export {
   ensureMatrixSession,
   matrixAsToken,
   matrixHsToken,
+  MatrixRevocationError,
+  revokeMatrixDevice,
   revokeMatrixSessions,
   type MatrixBridgeConfig,
+  type MatrixRevocationErrorKind,
   type MatrixIdentity,
 } from './identity.js';
 

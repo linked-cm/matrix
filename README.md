@@ -253,32 +253,57 @@ options directly.
 ## Ending sessions
 
 Matrix access tokens do not expire. Every call to the session route mints a new
-device and token, and each stays valid until it is revoked. When a person's
-access must end, the host calls `revokeMatrixSessions(webId, config)` from
-`@linked.cm/matrix/backend`:
+device and token, and each stays valid until it is revoked. The host ends them
+with two server primitives from `@linked.cm/matrix/backend`:
 
-- on sign-out;
-- when the person is removed;
-- when their account is frozen (for example after a decision with
-  `freezeAccount`);
-- when they are deleted.
+| When | Call | What ends |
+|---|---|---|
+| Sign-out on one browser or app | `revokeMatrixDevice(webId, config, deviceId)` | That device's token. Other devices and their encryption keys are untouched. |
+| Removal, freeze, deletion | `revokeMatrixSessions(webId, config)` | Every token, on every device. Their encryption keys go too. |
 
 ```ts
 // server-only — same config as ensureMatrixSession
-import { revokeMatrixSessions } from '@linked.cm/matrix/backend';
+import {
+  MatrixRevocationError,
+  revokeMatrixDevice,
+  revokeMatrixSessions,
+} from '@linked.cm/matrix/backend';
 
+// Sign-out: deviceId is the one the session route gave this browser.
+await revokeMatrixDevice(webId, config, deviceId);
+
+// Freeze: block new sessions first, then revoke.
+await blockMatrixSessions(webId); // host: resolveWebId / ensureSession now refuse
 await revokeMatrixSessions(webId, config);
 ```
 
-The appservice signs the person's puppet out on every device (`POST
-/logout/all`, asserted as that user), so every token issued for them stops
-working and their clients stop syncing. It does not deactivate the Matrix
-account or remove the person from rooms. The next session request mints a new
-token, so for a freeze or a removal the host's `resolveWebId` (or its
-`ensureSession`) must also refuse that person. The call throws when the bridge
-is not configured or the homeserver refuses, for example for a WebID that never
-opened a Matrix session; it never fails silently, and the host decides whether
-to retry.
+`deviceId` is `MatrixSessionInfo.deviceId`, which the session route returned to
+that browser. Both calls act as the person's own puppet, so a device id the
+client reports can only end that person's own device.
+
+**Order for a freeze, removal or deletion.** First make the host refuse new
+sessions for the person (its `resolveWebId` or its `ensureSession`). Then
+call `revokeMatrixSessions`. Revoking first leaves a gap in which the next
+session request mints a fresh token. Within one server process the package
+also closes the race with a mint already under way: a mint for the person
+that starts during the revocation is refused, and one already in flight is
+awaited and revoked again. Other processes are not covered, which is why the
+host-side block comes first.
+
+Neither call deactivates the Matrix account or removes the person from rooms.
+
+Failures throw `MatrixRevocationError`, never fail silently, and carry `kind`,
+plus `status` and `errcode` when the homeserver answered:
+
+- `not-configured`: no `as_token`;
+- `unreachable`: the homeserver could not be reached (`cause` is set);
+- `not-found`: the homeserver has no such device or user (`404`, `M_NOT_FOUND`,
+  `M_UNKNOWN_DEVICE`), so there is nothing to end;
+- `refused`: any other refusal.
+
+Continuwuity answers success when a puppet has no sessions. Other homeservers
+may refuse an appservice user that was never registered (`refused`, with
+`errcode`).
 
 ## Non-bypassable controls
 

@@ -92,3 +92,92 @@ describe('revokeMatrixSessions (M3)', () => {
     });
   });
 });
+
+describe('revocation follow-ups (PR 17 review F4-F6)', () => {
+  const config = (n: number) => ({
+    serverName: SERVER_NAME,
+    registrationPath: `tests/nonexistent-registration-revoke-f${n}.yaml`,
+  });
+
+  it('F4: revokeMatrixDevice ends one device only, asserted as the person', async () => {
+    vi.stubEnv('MATRIX_AS_TOKEN', 'as-token');
+    vi.stubEnv('MATRIX_HS_URL', 'http://hs.test');
+    const fetchMock = ok();
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await backend.revokeMatrixDevice(WEB_ID, config(1), 'DEV/1');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe(
+      `http://hs.test/_matrix/client/v3/devices/DEV%2F1?user_id=${encodeURIComponent(result.mxid)}`
+    );
+    expect(init?.method).toBe('DELETE');
+    expect(String(url)).not.toContain('logout');
+    await expect(backend.revokeMatrixDevice(WEB_ID, config(1), '')).rejects.toThrow(/deviceId/);
+  });
+
+  it('F6: failures are typed, so "no such device" differs from a real failure', async () => {
+    vi.stubEnv('MATRIX_AS_TOKEN', 'as-token');
+    const answer = (status: number, body: unknown) =>
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(body), { status })));
+
+    answer(404, { errcode: 'M_NOT_FOUND', error: 'Unknown device' });
+    const missing = await backend.revokeMatrixDevice(WEB_ID, config(2), 'GONE').catch((e) => e);
+    expect(missing).toBeInstanceOf(backend.MatrixRevocationError);
+    expect(missing).toMatchObject({ kind: 'not-found', status: 404, errcode: 'M_NOT_FOUND' });
+
+    answer(401, { errcode: 'M_UNKNOWN_TOKEN', error: 'Invalid access token' });
+    await expect(revokeMatrixSessions(WEB_ID, config(2))).rejects.toMatchObject({
+      kind: 'refused',
+      status: 401,
+      errcode: 'M_UNKNOWN_TOKEN',
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError('ECONNREFUSED'))));
+    const down = await revokeMatrixSessions(WEB_ID, config(2)).catch((e) => e);
+    expect(down).toMatchObject({ kind: 'unreachable' });
+    expect((down as Error).cause).toBeInstanceOf(TypeError);
+
+    vi.stubEnv('MATRIX_AS_TOKEN', '');
+    await expect(revokeMatrixSessions(WEB_ID, config(3))).rejects.toMatchObject({ kind: 'not-configured' });
+  });
+
+  it('F5: a mint in flight when revocation starts is revoked again; one that starts during it is refused', async () => {
+    vi.stubEnv('MATRIX_AS_TOKEN', 'as-token');
+    let releaseRegister!: () => void;
+    const registerGate = new Promise<void>((resolve) => (releaseRegister = resolve));
+    const logouts: number[] = [];
+    let step = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: unknown) => {
+        const path = String(url);
+        if (path.includes('/register')) {
+          await registerGate;
+          step += 1;
+          return new Response(JSON.stringify({ access_token: 'raced-token', device_id: 'RACE' }), { status: 200 });
+        }
+        if (path.includes('/logout/all')) logouts.push(step);
+        return new Response('{}', { status: 200 });
+      })
+    );
+    const inFlight = ensureMatrixSession(WEB_ID, config(4));
+    await Promise.resolve();
+    const revocation = revokeMatrixSessions(WEB_ID, config(4));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await expect(ensureMatrixSession(WEB_ID, config(4))).rejects.toThrow(/being revoked/);
+    releaseRegister();
+    await expect(inFlight).resolves.toMatchObject({ accessToken: 'raced-token' });
+    await revocation;
+    // One logout before the raced mint finished, and one after it.
+    expect(logouts).toEqual([0, 1]);
+  });
+
+  it('control: with nothing in flight, revocation is one call and minting works afterwards', async () => {
+    vi.stubEnv('MATRIX_AS_TOKEN', 'as-token');
+    const fetchMock = ok({ access_token: 'fresh', device_id: 'NEW' });
+    vi.stubGlobal('fetch', fetchMock);
+    await revokeMatrixSessions(WEB_ID, config(5));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await expect(ensureMatrixSession(WEB_ID, config(5))).resolves.toMatchObject({ accessToken: 'fresh' });
+  });
+});
