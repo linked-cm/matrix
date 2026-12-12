@@ -190,3 +190,37 @@ describe('matrixEventActorOf', () => {
     expect(matrixEventActorOf({ content: {} }, { relayUserIds: [RELAY] })).toBeUndefined();
   });
 });
+
+describe('relay route refuses an actor stamp at any depth (PR 17 review F2)', () => {
+  it("refuses Mallory's own edit that carries Alice's stamp inside m.new_content", async () => {
+    const { handler, dispatch } = handlerFor(MALLORY, { resolveEventActor: () => MALLORY.id });
+    const body = edit('$mallory-event');
+    (body.content['m.new_content'] as Record<string, unknown>)['cm.linked.actor'] = ALICE;
+    const res = mockRes();
+    await handler({ body }, res);
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({ error: 'invalid-matrix-event' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('refuses a stamp nested in arrays, with or without resolveEventActor', async () => {
+    const { handler, dispatch } = handlerFor(MALLORY, { resolveEventActor: undefined });
+    const res = mockRes();
+    await handler(
+      { body: { roomId: ROOM, eventType: 'org.example.card', content: { items: [{ deep: [{ 'cm.linked.actor': ALICE }] }] } } },
+      res
+    );
+    expect(res.statusCode).toBe(400);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('control: an edit without a stamp is still relayed, and the relay stamps only the top level', async () => {
+    const { handler, dispatch } = handlerFor(MALLORY, { resolveEventActor: () => MALLORY.id });
+    const res = mockRes();
+    await handler({ body: edit('$mallory-event') }, res);
+    expect(res.body).toEqual({ event_id: '$relayed' });
+    const sent = (dispatch.mock.calls[0] as unknown as [{ content: Record<string, unknown> }])[0].content;
+    expect(sent['cm.linked.actor']).toEqual(MALLORY);
+    expect(sent['m.new_content']).not.toHaveProperty('cm.linked.actor');
+  });
+});

@@ -359,8 +359,9 @@ useMatrixTransport({
 });
 ```
 
-The enforced route rejects all body identity fields and stamps its own trusted
-logical actor. A silent denial returns the same `{ event_id }` response shape as
+The enforced route rejects all body identity fields, and any content that
+carries the actor field at any depth (for example inside an edit's
+`m.new_content`), and stamps its own trusted logical actor. A silent denial returns the same `{ event_id }` response shape as
 a dispatched event and never calls the relay. A missing or throwing control is
 an explicit failure, never an unscanned send.
 

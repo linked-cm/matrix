@@ -125,6 +125,21 @@ function hasIdentityKey(record: Record<string, unknown>): boolean {
   );
 }
 
+/** Whether `key` is an own property of any object nested in `value` (iterative: no stack depth limit). */
+function hasKeyAtAnyDepth(value: unknown, key: string): boolean {
+  const pending: unknown[] = [value];
+  while (pending.length) {
+    const next = pending.pop();
+    if (Array.isArray(next)) {
+      pending.push(...next);
+    } else if (isRecord(next)) {
+      if (Object.prototype.hasOwnProperty.call(next, key)) return true;
+      pending.push(...Object.values(next));
+    }
+  }
+  return false;
+}
+
 function parseEvent(
   body: unknown,
   maxContentBytes: number,
@@ -140,7 +155,6 @@ function parseEvent(
     !eventType.trim() ||
     eventType.length > 255 ||
     !isRecord(content) ||
-    Object.prototype.hasOwnProperty.call(content, actorContentField) ||
     (transactionId !== undefined &&
       (typeof transactionId !== 'string' || transactionId.length > 255))
   ) {
@@ -156,6 +170,9 @@ function parseEvent(
   } catch {
     return null;
   }
+  // Only the relay stamps an actor. A stamp anywhere in the content, such as
+  // inside an edit's `m.new_content`, is a client claiming someone's identity.
+  if (hasKeyAtAnyDepth(content, actorContentField)) return null;
   return {
     roomId,
     eventType,
