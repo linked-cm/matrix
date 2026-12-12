@@ -130,8 +130,12 @@ function snapshotRoom(
     room.getLiveTimeline?.()?.getEvents?.() ?? []
   ).map((ev: any): TimelineItem => {
     const transportSender = ev.getSender?.() ?? '';
+    // The event's OWN content, never the SDK's replacement: matrix-js-sdk
+    // applies an m.replace whenever the transport senders match, which in a
+    // relay-locked room is every edit. The projection decides which edits
+    // count, by the actor-resolved sender (`toMessages`).
     const content = {
-      ...(ev.getContent?.() ?? {}),
+      ...(ev.getOriginalContent?.() ?? ev.getContent?.() ?? {}),
       ...(ev.event?.redacts ? { redacts: ev.event.redacts } : {}),
     };
     const stampedActor = bots.has(transportSender)
