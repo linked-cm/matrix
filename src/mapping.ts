@@ -376,8 +376,8 @@ export function aggregatePolls(
  * Timeline → messages. `m.room.message` text renders as text; any event under the
  * host's card prefix, OR a card payload in the host's card content field, becomes
  * the opaque payload the UI hands to `renderCard`. Relation events aggregate onto
- * their targets: m.reaction → `reactions`/`myReactions`, m.replace → replaced text
- * + `edited`, m.in_reply_to → `replyTo`, redactions drop the message entirely.
+ * their targets: m.reaction → `reactions`/`myReactions`, m.replace from the target's
+ * own sender → replaced text + `edited` (anyone else's is ignored), m.in_reply_to → `replyTo`, redactions drop the message entirely.
  * Everything else (state, receipts) is skipped.
  */
 export function toMessages(
@@ -409,6 +409,10 @@ export function toMessages(
       continue;
     }
     if (item.type === 'm.room.message' && rel?.rel_type === 'm.replace' && rel.event_id) {
+      // Only the original sender may replace an event (Matrix spec: clients
+      // must ignore replacements from anyone else). `sender` is the
+      // actor-resolved sender, so relay-carried edits are checked too.
+      if (byId.get(rel.event_id)?.sender !== item.sender) continue;
       const prev = edits.get(rel.event_id);
       if (!prev || item.ts >= prev.ts) edits.set(rel.event_id, item);
     }
