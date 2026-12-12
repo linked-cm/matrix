@@ -4,7 +4,11 @@ export {
   ensureMatrixSession,
   matrixAsToken,
   matrixHsToken,
+  MatrixRevocationError,
+  revokeMatrixDevice,
+  revokeMatrixSessions,
   type MatrixBridgeConfig,
+  type MatrixRevocationErrorKind,
   type MatrixIdentity,
 } from './identity.js';
 
@@ -41,6 +45,7 @@ export {
   DEFAULT_MATRIX_ACTOR_FIELD,
   createMatrixEnforcedSendHandler,
   createModeratedRoomPowerLevels,
+  matrixEventActorOf,
   type MatrixEnforcedSendHandler,
   type MatrixEnforcedSendOptions,
   type MatrixEnforcementControl,

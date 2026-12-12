@@ -250,6 +250,61 @@ useMatrixTransport({
 `fetchMatrixSession({ name, sessionRoute, headers, credentials })` takes the same
 options directly.
 
+## Ending sessions
+
+Matrix access tokens do not expire. Every call to the session route mints a new
+device and token, and each stays valid until it is revoked. The host ends them
+with two server primitives from `@linked.cm/matrix/backend`:
+
+| When | Call | What ends |
+|---|---|---|
+| Sign-out on one browser or app | `revokeMatrixDevice(webId, config, deviceId)` | That device's token. Other devices and their encryption keys are untouched. |
+| Removal, freeze, deletion | `revokeMatrixSessions(webId, config)` | Every token, on every device. Their encryption keys go too. |
+
+```ts
+// server-only — same config as ensureMatrixSession
+import {
+  MatrixRevocationError,
+  revokeMatrixDevice,
+  revokeMatrixSessions,
+} from '@linked.cm/matrix/backend';
+
+// Sign-out: deviceId is the one the session route gave this browser.
+await revokeMatrixDevice(webId, config, deviceId);
+
+// Freeze: block new sessions first, then revoke.
+await blockMatrixSessions(webId); // host: resolveWebId / ensureSession now refuse
+await revokeMatrixSessions(webId, config);
+```
+
+`deviceId` is `MatrixSessionInfo.deviceId`, which the session route returned to
+that browser. Both calls act as the person's own puppet, so a device id the
+client reports can only end that person's own device.
+
+**Order for a freeze, removal or deletion.** First make the host refuse new
+sessions for the person (its `resolveWebId` or its `ensureSession`). Then
+call `revokeMatrixSessions`. Revoking first leaves a gap in which the next
+session request mints a fresh token. Within one server process the package
+also closes the race with a mint already under way: a mint for the person
+that starts during the revocation is refused, and one already in flight is
+awaited and revoked again. Other processes are not covered, which is why the
+host-side block comes first.
+
+Neither call deactivates the Matrix account or removes the person from rooms.
+
+Failures throw `MatrixRevocationError`, never fail silently, and carry `kind`,
+plus `status` and `errcode` when the homeserver answered:
+
+- `not-configured`: no `as_token`;
+- `unreachable`: the homeserver could not be reached (`cause` is set);
+- `not-found`: the homeserver has no such device or user (`404`, `M_NOT_FOUND`,
+  `M_UNKNOWN_DEVICE`), so there is nothing to end;
+- `refused`: any other refusal.
+
+Continuwuity answers success when a puppet has no sessions. Other homeservers
+may refuse an appservice user that was never registered (`refused`, with
+`errcode`).
+
 ## Non-bypassable controls
 
 A client-side `beforeSend` callback is useful UX, but it is not enforcement: a
@@ -271,6 +326,7 @@ import {
   createMatrixEnforcedSendHandler,
   createMatrixSessionHandler,
   createModeratedRoomPowerLevels,
+  matrixEventActorOf,
 } from '@linked.cm/matrix/backend';
 
 const policyId = 'community-safety-v1';
@@ -302,6 +358,11 @@ registerRoute(
     authorize: ({ callerId, roomId }) =>
       authorizeProtectedRoom(callerId, roomId),
     controls: [accountRestrictionControl, messageSafetyControl],
+    // Who wrote an existing event, so members can redact or edit only their own.
+    resolveEventActor: async ({ roomId, eventId }) =>
+      matrixEventActorOf(await relay.fetchEvent(roomId, eventId), {
+        relayUserIds: ['@relay:chat.example.org'],
+      }),
     dispatch: (event) => relay.send(event),
     onDenied: (event, decision, controlId) =>
       auditDeniedEvent(event, decision, controlId),
@@ -323,15 +384,47 @@ useMatrixTransport({
 });
 ```
 
-The enforced route rejects all body identity fields and stamps its own trusted
-logical actor. A silent denial returns the same `{ event_id }` response shape as
+The enforced route rejects all body identity fields, and any content that
+carries the actor field at any depth (for example inside an edit's
+`m.new_content`), and stamps its own trusted logical actor. A silent denial returns the same `{ event_id }` response shape as
 a dispatched event and never calls the relay. A missing or throwing control is
 an explicit failure, never an unscanned send.
+
+The relay redacts and edits with its own power, so the route must also know
+who wrote the event being changed. Set `resolveEventActor`: it returns the
+logical author of an existing event (`matrixEventActorOf` reads it from the raw
+event, honouring the stamp only when a relay sent it). With it set, a
+redaction or an `m.replace` edit is dispatched only when the target's author is
+the caller's own actor; another person's event, an unknown event, or a
+redaction without `redacts` is refused (`403 not-event-owner`, or `400`), and a
+lookup failure is `503`. Moderators redact other people's events through
+`createMatrixModerationHandler`, whose `authorize` is the host's decision.
+Without `resolveEventActor` the route cannot tell who wrote the target, so
+`authorize` must check ownership of `content.redacts` and of an `m.replace`
+`event_id` itself; otherwise any member can delete or rewrite anyone's message.
+
+The client applies the same rule when it renders: an `m.replace` edit counts
+only when it comes from the sender of the event it replaces.
 
 The room power levels are essential. Using only the route or only
 `requireEnforcement` is not non-bypassable. Hosts must also keep the relay token
 server-side and prevent provisioning of unprotected rooms in a moderated
 namespace.
+
+Power levels do not cover everything a member's own token can do, and this
+package does not block the rest:
+
+- **Profile changes.** A member can change their own display name and avatar
+  at any time. The change is an `m.room.member` event in every room they are
+  in, and power levels never stop it. It reaches the room without passing the
+  relay's controls. The session route's body `name` sets the display name too,
+  unless the host sets `resolveDisplayName`. Hosts that screen what members
+  show to each other must screen or replace profile data themselves.
+- **Room creation and invites.** The token the session route returns can
+  create rooms and invite other puppets. Nothing in the package or the shipped
+  `infra/` configuration restricts that, so a host's appservice or homeserver
+  configuration must refuse or leave rooms it did not provision. The client
+  does not join invites on its own.
 
 For true device-to-device E2EE, the homeserver and relay see only ciphertext and
 cannot enforce plaintext content policy. Metadata controls, account freezes,
@@ -345,6 +438,12 @@ is an explicitly disclosed encryption endpoint.
 template, and the bootstrap scripts. Continuwuity is a Rust homeserver with
 embedded RocksDB; it runs as a sibling container to the app and shares only the
 identity spine, never a database.
+
+Unlike the code, these files are one deployment's configuration, kept as a
+worked example: they name its server (`serve.create.now`), its bot users and
+its room aliases. Replace those names before using them.
+`infra/gen-registration.sh` writes the registration from
+`appservice.example.yaml` with fresh tokens.
 
 ## Ontology
 

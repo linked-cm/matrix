@@ -78,9 +78,15 @@ export function matrixHsToken(registrationPath = DEFAULT_REGISTRATION_PATH): str
   return hsTokenCache.get(registrationPath)!;
 }
 
-async function hs(path: string, body: unknown, token: string, query = '') {
+async function hs(
+  path: string,
+  body: unknown,
+  token: string,
+  query = '',
+  method: 'POST' | 'DELETE' = 'POST',
+) {
   const res = await fetch(`${HS_URL()}/_matrix/client/v3${path}${query}`, {
-    method: 'POST',
+    method,
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
@@ -88,8 +94,14 @@ async function hs(path: string, body: unknown, token: string, query = '') {
     body: JSON.stringify(body),
   });
   const json: any = await res.json().catch(() => ({}));
-  return { ok: res.ok, json };
+  return { ok: res.ok, status: res.status, json };
 }
+
+// Process-local bookkeeping so a revocation cannot be outrun by a mint for the
+// same puppet: mints in flight when a revocation starts are awaited and
+// revoked again, and mints that start during a revocation are refused.
+const mintsInFlight = new Map<string, Set<Promise<unknown>>>();
+const revoking = new Map<string, number>();
 
 /**
  * Privileged server primitive. Register-or-login the puppet for `webId` and
@@ -123,7 +135,29 @@ export async function ensureMatrixSession(
   // call, when the key is missing or short.
   const localpart = await matrixLocalpartFor(webId, config);
   const mxid = `@${localpart}:${config.serverName}`;
+  if (revoking.has(mxid)) {
+    throw new Error('Matrix session refused: this person\'s sessions are being revoked.');
+  }
+  const mint = mintSession(webId, config, displayName, asToken, localpart, mxid);
+  const inFlight = mintsInFlight.get(mxid) ?? new Set<Promise<unknown>>();
+  mintsInFlight.set(mxid, inFlight);
+  inFlight.add(mint);
+  try {
+    return await mint;
+  } finally {
+    inFlight.delete(mint);
+    if (!inFlight.size) mintsInFlight.delete(mxid);
+  }
+}
 
+async function mintSession(
+  webId: string,
+  config: MatrixBridgeConfig,
+  displayName: string | undefined,
+  asToken: string,
+  localpart: string,
+  mxid: string,
+): Promise<MatrixIdentity> {
   let session = await hs(
     '/register',
     { type: 'm.login.application_service', username: localpart },
@@ -197,4 +231,133 @@ export async function ensureMatrixSession(
     // Browser-facing: server-side calls in this module keep using HS_URL().
     homeserverUrl: HS_PUBLIC_URL(),
   };
+}
+
+/** Why a revocation failed. `not-found`: the homeserver has no such device or user. */
+export type MatrixRevocationErrorKind =
+  | 'not-configured'
+  | 'not-found'
+  | 'refused'
+  | 'unreachable';
+
+/** A revocation that did not happen. Never swallowed: the host decides whether to retry. */
+export class MatrixRevocationError extends Error {
+  readonly kind: MatrixRevocationErrorKind;
+  /** HTTP status from the homeserver, when it answered. */
+  readonly status?: number;
+  /** Matrix `errcode` from the homeserver, when it sent one. */
+  readonly errcode?: string;
+
+  constructor(
+    kind: MatrixRevocationErrorKind,
+    message: string,
+    details: { status?: number; errcode?: string; cause?: unknown } = {},
+  ) {
+    super(message, details.cause === undefined ? undefined : { cause: details.cause });
+    this.name = 'MatrixRevocationError';
+    this.kind = kind;
+    this.status = details.status;
+    this.errcode = details.errcode;
+  }
+}
+
+async function revocationTarget(webId: string, config: MatrixBridgeConfig) {
+  const registrationPath = config.registrationPath ?? DEFAULT_REGISTRATION_PATH;
+  const asToken = matrixAsToken(registrationPath);
+  if (!asToken) {
+    throw new MatrixRevocationError(
+      'not-configured',
+      `Matrix bridge is not configured (no as_token in env or ${registrationPath}) — run the bootstrap script.`,
+    );
+  }
+  const localpart = await matrixLocalpartFor(webId, config);
+  return { asToken, mxid: `@${localpart}:${config.serverName}` };
+}
+
+/** One appservice call asserted as `mxid`; any failure becomes a typed error. */
+async function revokeCall(
+  path: string,
+  asToken: string,
+  mxid: string,
+  method: 'POST' | 'DELETE',
+): Promise<void> {
+  let result: Awaited<ReturnType<typeof hs>>;
+  try {
+    result = await hs(path, {}, asToken, `?user_id=${encodeURIComponent(mxid)}`, method);
+  } catch (cause) {
+    throw new MatrixRevocationError('unreachable', 'Matrix revocation failed: homeserver unreachable', { cause });
+  }
+  if (result.ok) return;
+  const errcode = typeof result.json?.errcode === 'string' ? result.json.errcode : undefined;
+  const kind =
+    result.status === 404 || errcode === 'M_NOT_FOUND' || errcode === 'M_UNKNOWN_DEVICE'
+      ? 'not-found'
+      : 'refused';
+  throw new MatrixRevocationError(
+    kind,
+    `Matrix revocation failed: ${errcode ?? result.status} ${result.json?.error ?? ''}`.trim(),
+    { status: result.status, errcode },
+  );
+}
+
+/**
+ * Privileged server primitive. End ONE Matrix session: delete the puppet's
+ * device `deviceId` (`DELETE /devices/{deviceId}`, asserted as the person), so
+ * that device's access token stops working. Use it on sign-out: the person's
+ * other devices, and their encryption keys, are untouched.
+ *
+ * `deviceId` is the one the session route returned to that browser
+ * (`MatrixSessionInfo.deviceId`). The call is scoped to this WebID's puppet,
+ * so a device id reported by the client can only end that person's own device.
+ *
+ * Throws `MatrixRevocationError`.
+ */
+export async function revokeMatrixDevice(
+  webId: string,
+  config: MatrixBridgeConfig,
+  deviceId: string,
+): Promise<{ mxid: string; deviceId: string }> {
+  if (typeof deviceId !== 'string' || !deviceId.trim()) {
+    throw new TypeError('revokeMatrixDevice requires a deviceId');
+  }
+  const { asToken, mxid } = await revocationTarget(webId, config);
+  await revokeCall(`/devices/${encodeURIComponent(deviceId)}`, asToken, mxid, 'DELETE');
+  return { mxid, deviceId };
+}
+
+/**
+ * Privileged server primitive. End EVERY Matrix session of the person: the
+ * appservice signs their puppet out on all devices (`POST /logout/all`,
+ * asserted as the person), so every token issued for them stops working and
+ * their devices' encryption keys are deleted. Use it on removal, freeze and
+ * deletion, not on an ordinary sign-out (`revokeMatrixDevice`).
+ *
+ * Order matters. First make the host refuse new sessions for the person (its
+ * `resolveWebId` or `ensureSession`), then call this. Within this process the
+ * package also closes the race: a mint for the person that starts while this
+ * runs is refused, and one already in flight is awaited and revoked again.
+ * Other server processes are not covered, so the host-side block comes first.
+ *
+ * It does not deactivate the account or leave rooms. Throws
+ * `MatrixRevocationError`.
+ */
+export async function revokeMatrixSessions(
+  webId: string,
+  config: MatrixBridgeConfig,
+): Promise<{ mxid: string }> {
+  const { asToken, mxid } = await revocationTarget(webId, config);
+  revoking.set(mxid, (revoking.get(mxid) ?? 0) + 1);
+  try {
+    await revokeCall('/logout/all', asToken, mxid, 'POST');
+    const raced = [...(mintsInFlight.get(mxid) ?? [])];
+    if (raced.length) {
+      await Promise.allSettled(raced);
+      await revokeCall('/logout/all', asToken, mxid, 'POST');
+    }
+  } finally {
+    const left = (revoking.get(mxid) ?? 1) - 1;
+    if (left > 0) revoking.set(mxid, left);
+    else revoking.delete(mxid);
+  }
+  return { mxid };
 }

@@ -8,7 +8,8 @@ export default defineConfig({
       deps: {
         // LINKED primitives ship component CSS beside their ESM. Inline the package so Vite,
         // rather than Node's native loader, transforms those style imports during package tests.
-        inline: [/@_linked\/primitives/],
+        // matrix-js-sdk's ESM needs Vite's transform under Node; the client tests run the real SDK.
+        inline: [/@_linked\/primitives/, 'matrix-js-sdk'],
       },
     },
   },
