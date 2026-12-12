@@ -250,6 +250,36 @@ useMatrixTransport({
 `fetchMatrixSession({ name, sessionRoute, headers, credentials })` takes the same
 options directly.
 
+## Ending sessions
+
+Matrix access tokens do not expire. Every call to the session route mints a new
+device and token, and each stays valid until it is revoked. When a person's
+access must end, the host calls `revokeMatrixSessions(webId, config)` from
+`@linked.cm/matrix/backend`:
+
+- on sign-out;
+- when the person is removed;
+- when their account is frozen (for example after a decision with
+  `freezeAccount`);
+- when they are deleted.
+
+```ts
+// server-only — same config as ensureMatrixSession
+import { revokeMatrixSessions } from '@linked.cm/matrix/backend';
+
+await revokeMatrixSessions(webId, config);
+```
+
+The appservice signs the person's puppet out on every device (`POST
+/logout/all`, asserted as that user), so every token issued for them stops
+working and their clients stop syncing. It does not deactivate the Matrix
+account or remove the person from rooms. The next session request mints a new
+token, so for a freeze or a removal the host's `resolveWebId` (or its
+`ensureSession`) must also refuse that person. The call throws when the bridge
+is not configured or the homeserver refuses, for example for a WebID that never
+opened a Matrix session; it never fails silently, and the host decides whether
+to retry.
+
 ## Non-bypassable controls
 
 A client-side `beforeSend` callback is useful UX, but it is not enforcement: a

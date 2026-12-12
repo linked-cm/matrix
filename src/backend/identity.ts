@@ -198,3 +198,46 @@ export async function ensureMatrixSession(
     homeserverUrl: HS_PUBLIC_URL(),
   };
 }
+
+/**
+ * Privileged server primitive. Sign the person's Matrix puppet out on every
+ * device: each access token `ensureMatrixSession` issued for this WebID stops
+ * working at once, and their clients stop syncing. The appservice acts as the
+ * puppet (`user_id` assertion) and calls `POST /logout/all`.
+ *
+ * Matrix tokens do not expire, so the host calls this whenever a person's
+ * access must end: sign-out, removal, freeze, and deletion. It does not
+ * deactivate the account or leave rooms. A later `ensureMatrixSession` mints
+ * a new token, so a host that freezes or removes someone must also stop
+ * minting for them (its `resolveWebId` or `ensureSession` refuses).
+ *
+ * Throws when the bridge is not configured or the homeserver refuses, for
+ * example for a WebID that never had a Matrix session. Revocation never fails
+ * silently; the host decides whether to retry.
+ */
+export async function revokeMatrixSessions(
+  webId: string,
+  config: MatrixBridgeConfig,
+): Promise<{ mxid: string }> {
+  const registrationPath = config.registrationPath ?? DEFAULT_REGISTRATION_PATH;
+  const asToken = matrixAsToken(registrationPath);
+  if (!asToken) {
+    throw new Error(
+      `Matrix bridge is not configured (no as_token in env or ${registrationPath}) — run the bootstrap script.`,
+    );
+  }
+  const localpart = await matrixLocalpartFor(webId, config);
+  const mxid = `@${localpart}:${config.serverName}`;
+  const result = await hs(
+    '/logout/all',
+    {},
+    asToken,
+    `?user_id=${encodeURIComponent(mxid)}`,
+  );
+  if (!result.ok) {
+    throw new Error(
+      `Matrix revocation failed: ${result.json?.errcode ?? 'unknown'} ${result.json?.error ?? ''}`.trim(),
+    );
+  }
+  return { mxid };
+}
