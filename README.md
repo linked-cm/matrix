@@ -385,6 +385,21 @@ The room power levels are essential. Using only the route or only
 server-side and prevent provisioning of unprotected rooms in a moderated
 namespace.
 
+Power levels do not cover everything a member's own token can do, and this
+package does not block the rest:
+
+- **Profile changes.** A member can change their own display name and avatar
+  at any time. The change is an `m.room.member` event in every room they are
+  in, and power levels never stop it. It reaches the room without passing the
+  relay's controls. The session route's body `name` sets the display name too,
+  unless the host sets `resolveDisplayName`. Hosts that screen what members
+  show to each other must screen or replace profile data themselves.
+- **Room creation and invites.** The token the session route returns can
+  create rooms and invite other puppets. Nothing in the package or the shipped
+  `infra/` configuration restricts that, so a host's appservice or homeserver
+  configuration must refuse or leave rooms it did not provision. The client
+  does not join invites on its own.
+
 For true device-to-device E2EE, the homeserver and relay see only ciphertext and
 cannot enforce plaintext content policy. Metadata controls, account freezes,
 blocking, rate limits, and user reports still work. A plaintext scanner can be
