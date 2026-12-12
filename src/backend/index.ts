@@ -41,6 +41,7 @@ export {
   DEFAULT_MATRIX_ACTOR_FIELD,
   createMatrixEnforcedSendHandler,
   createModeratedRoomPowerLevels,
+  matrixEventActorOf,
   type MatrixEnforcedSendHandler,
   type MatrixEnforcedSendOptions,
   type MatrixEnforcementControl,

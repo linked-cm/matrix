@@ -64,6 +64,21 @@ export interface MatrixEnforcedSendOptions {
     decision: Readonly<MatrixEnforcementDecision>,
     controlId: string
   ): void | Promise<void>;
+  /**
+   * Logical author of an existing room event: the stamped actor id when the
+   * relay sent it, otherwise its Matrix sender (`matrixEventActorOf` computes
+   * this from the raw event). When set, a relayed redaction or `m.replace`
+   * edit is dispatched only when the target's author is the caller's own
+   * actor. Anything else, including an unknown target, is refused with
+   * `403 not-event-owner`; a throwing resolver is `503`. Redacting other
+   * people's events belongs to `createMatrixModerationHandler`.
+   *
+   * Optional for backward compatibility. Without it the package cannot tell
+   * who wrote the target, and `authorize` must make that check itself.
+   */
+  resolveEventActor?(
+    target: Readonly<{ roomId: string; eventId: string }>
+  ): string | null | undefined | Promise<string | null | undefined>;
   actorContentField?: string;
   maxContentBytes?: number;
   syntheticEventId?: () => string;
@@ -149,6 +164,47 @@ function parseEvent(
   };
 }
 
+/**
+ * The event an outbound event acts on, when it changes someone's existing
+ * event: the target of a redaction or of an `m.replace` edit. `null` means a
+ * redaction that names no target. Reactions and replies are not changes.
+ */
+function changedEventOf(
+  event: Pick<MatrixOutboundEvent, 'eventType' | 'content'>
+): string | null | undefined {
+  if (event.eventType === 'm.room.redaction') {
+    const redacts = event.content.redacts;
+    return typeof redacts === 'string' && redacts ? redacts : null;
+  }
+  const relation = event.content['m.relates_to'];
+  if (isRecord(relation) && relation.rel_type === 'm.replace') {
+    return typeof relation.event_id === 'string' && relation.event_id
+      ? relation.event_id
+      : null;
+  }
+  return undefined;
+}
+
+/**
+ * Logical author of a raw Matrix event, the way the client projects it: the
+ * actor the relay stamped when one of `relayUserIds` sent the event, else the
+ * Matrix sender. A stamp on an event a relay did not send is ignored.
+ */
+export function matrixEventActorOf(
+  event: { sender?: unknown; content?: unknown },
+  options: { relayUserIds: Iterable<string>; actorContentField?: string }
+): string | undefined {
+  const sender = typeof event?.sender === 'string' ? event.sender : undefined;
+  if (!sender) return undefined;
+  const relays = new Set(options.relayUserIds);
+  if (!relays.has(sender) || !isRecord(event.content)) return sender;
+  const stamp =
+    event.content[options.actorContentField ?? DEFAULT_MATRIX_ACTOR_FIELD];
+  return isRecord(stamp) && typeof stamp.id === 'string' && stamp.id
+    ? stamp.id
+    : sender;
+}
+
 function failure(error: string, status = 403): MatrixEnforcementDecision {
   return { allowed: false, status, error };
 }
@@ -222,6 +278,30 @@ export function createMatrixEnforcedSendHandler(
       return res.status(503).json({ error: 'matrix-identity-unavailable' });
     }
     const event: MatrixOutboundEvent = { callerId, actor, ...parsed };
+
+    // Ownership: a member may redact or edit only their own events here.
+    if (options.resolveEventActor) {
+      const targetId = changedEventOf(event);
+      if (targetId === null) {
+        return res.status(400).json({ error: 'invalid-matrix-event' });
+      }
+      if (targetId !== undefined) {
+        let owner: string | null | undefined;
+        try {
+          owner = await options.resolveEventActor({
+            roomId: event.roomId,
+            eventId: targetId,
+          });
+        } catch {
+          return res
+            .status(503)
+            .json({ error: 'matrix-event-owner-unavailable' });
+        }
+        if (typeof owner !== 'string' || owner !== actor.id) {
+          return res.status(403).json({ error: 'not-event-owner' });
+        }
+      }
+    }
 
     let authorization: MatrixEnforcementDecision;
     try {

@@ -271,6 +271,7 @@ import {
   createMatrixEnforcedSendHandler,
   createMatrixSessionHandler,
   createModeratedRoomPowerLevels,
+  matrixEventActorOf,
 } from '@linked.cm/matrix/backend';
 
 const policyId = 'community-safety-v1';
@@ -302,6 +303,11 @@ registerRoute(
     authorize: ({ callerId, roomId }) =>
       authorizeProtectedRoom(callerId, roomId),
     controls: [accountRestrictionControl, messageSafetyControl],
+    // Who wrote an existing event, so members can redact or edit only their own.
+    resolveEventActor: async ({ roomId, eventId }) =>
+      matrixEventActorOf(await relay.fetchEvent(roomId, eventId), {
+        relayUserIds: ['@relay:chat.example.org'],
+      }),
     dispatch: (event) => relay.send(event),
     onDenied: (event, decision, controlId) =>
       auditDeniedEvent(event, decision, controlId),
@@ -327,6 +333,22 @@ The enforced route rejects all body identity fields and stamps its own trusted
 logical actor. A silent denial returns the same `{ event_id }` response shape as
 a dispatched event and never calls the relay. A missing or throwing control is
 an explicit failure, never an unscanned send.
+
+The relay redacts and edits with its own power, so the route must also know
+who wrote the event being changed. Set `resolveEventActor`: it returns the
+logical author of an existing event (`matrixEventActorOf` reads it from the raw
+event, honouring the stamp only when a relay sent it). With it set, a
+redaction or an `m.replace` edit is dispatched only when the target's author is
+the caller's own actor; another person's event, an unknown event, or a
+redaction without `redacts` is refused (`403 not-event-owner`, or `400`), and a
+lookup failure is `503`. Moderators redact other people's events through
+`createMatrixModerationHandler`, whose `authorize` is the host's decision.
+Without `resolveEventActor` the route cannot tell who wrote the target, so
+`authorize` must check ownership of `content.redacts` and of an `m.replace`
+`event_id` itself; otherwise any member can delete or rewrite anyone's message.
+
+The client applies the same rule when it renders: an `m.replace` edit counts
+only when it comes from the sender of the event it replaces.
 
 The room power levels are essential. Using only the route or only
 `requireEnforcement` is not non-bypassable. Hosts must also keep the relay token
