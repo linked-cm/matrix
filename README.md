@@ -413,6 +413,12 @@ template, and the bootstrap scripts. Continuwuity is a Rust homeserver with
 embedded RocksDB; it runs as a sibling container to the app and shares only the
 identity spine, never a database.
 
+Unlike the code, these files are one deployment's configuration, kept as a
+worked example: they name its server (`serve.create.now`), its bot users and
+its room aliases. Replace those names before using them.
+`infra/gen-registration.sh` writes the registration from
+`appservice.example.yaml` with fresh tokens.
+
 ## Ontology
 
 The package owns the ontology namespace `https://linked.cm/ont/matrix/` (suggested prefix
