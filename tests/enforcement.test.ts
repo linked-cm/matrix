@@ -39,16 +39,24 @@ const allowControl = (): MatrixEnforcementControl => ({
 });
 
 describe('createMatrixEnforcedSendHandler', () => {
-  it('requires at least one real control', () => {
+  it('requires at least one real control and resolveEventActor', () => {
     const base = {
       resolveWebId: () => WEB_ID,
       resolveActor: () => ACTOR,
+      resolveEventActor: () => ACTOR.id,
       authorize: () => ({ allowed: true }),
       dispatch: async () => ({ eventId: '$sent' }),
     };
     expect(() =>
       createMatrixEnforcedSendHandler({ ...base, controls: [] })
     ).toThrow(/at least one control/);
+    expect(() =>
+      createMatrixEnforcedSendHandler({
+        ...base,
+        resolveEventActor: undefined as never,
+        controls: [allowControl()],
+      })
+    ).toThrow(/resolveEventActor/);
   });
 
   it('derives identity from the session and rejects injected identity', async () => {
@@ -56,6 +64,7 @@ describe('createMatrixEnforcedSendHandler', () => {
     const handler = createMatrixEnforcedSendHandler({
       resolveWebId: () => WEB_ID,
       resolveActor: () => ACTOR,
+      resolveEventActor: () => ACTOR.id,
       authorize: () => ({ allowed: true }),
       controls: [allowControl()],
       dispatch,
@@ -75,6 +84,7 @@ describe('createMatrixEnforcedSendHandler', () => {
     const handler = createMatrixEnforcedSendHandler({
       resolveWebId: () => WEB_ID,
       resolveActor: () => ACTOR,
+      resolveEventActor: () => ACTOR.id,
       authorize: () => ({ allowed: true }),
       controls: [{ id: 'safety', evaluate }],
       dispatch,
@@ -99,6 +109,7 @@ describe('createMatrixEnforcedSendHandler', () => {
     const handler = createMatrixEnforcedSendHandler({
       resolveWebId: () => WEB_ID,
       resolveActor: () => ACTOR,
+      resolveEventActor: () => ACTOR.id,
       authorize: () => ({ allowed: true }),
       controls: [
         { id: 'safety', evaluate: () => ({ allowed: false, silent: true }) },
@@ -124,6 +135,7 @@ describe('createMatrixEnforcedSendHandler', () => {
     const handler = createMatrixEnforcedSendHandler({
       resolveWebId: () => WEB_ID,
       resolveActor: () => ACTOR,
+      resolveEventActor: () => ACTOR.id,
       authorize: () => ({ allowed: true }),
       controls: [
         { id: 'safety', evaluate: () => Promise.reject(new Error('down')) },

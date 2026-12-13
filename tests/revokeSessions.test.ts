@@ -180,4 +180,40 @@ describe('revocation follow-ups (PR 17 review F4-F6)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     await expect(ensureMatrixSession(WEB_ID, config(5))).resolves.toMatchObject({ accessToken: 'fresh' });
   });
+
+  it('first-time /register in flight when revocation gets 404 M_NOT_FOUND still awaits and revokes the minted session', async () => {
+    vi.stubEnv('MATRIX_AS_TOKEN', 'as-token');
+    let releaseRegister!: () => void;
+    const registerGate = new Promise<void>((resolve) => (releaseRegister = resolve));
+    let registered = false;
+    const logoutResults: number[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: unknown) => {
+        const path = String(url);
+        if (path.includes('/register')) {
+          await registerGate;
+          registered = true;
+          return new Response(JSON.stringify({ access_token: 'raced-token', device_id: 'D1' }), { status: 200 });
+        }
+        if (path.includes('/logout/all')) {
+          const status = registered ? 200 : 404;
+          logoutResults.push(status);
+          return new Response(
+            registered ? '{}' : JSON.stringify({ errcode: 'M_NOT_FOUND', error: 'User not found' }),
+            { status }
+          );
+        }
+        return new Response('{}', { status: 200 });
+      })
+    );
+    const inFlight = ensureMatrixSession(WEB_ID, config(6));
+    await Promise.resolve();
+    const revocation = revokeMatrixSessions(WEB_ID, config(6));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    releaseRegister();
+    await expect(inFlight).resolves.toMatchObject({ accessToken: 'raced-token' });
+    await expect(revocation).resolves.toMatchObject({ mxid: expect.any(String) });
+    expect(logoutResults).toEqual([404, 200]);
+  });
 });

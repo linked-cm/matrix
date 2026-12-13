@@ -67,16 +67,13 @@ export interface MatrixEnforcedSendOptions {
   /**
    * Logical author of an existing room event: the stamped actor id when the
    * relay sent it, otherwise its Matrix sender (`matrixEventActorOf` computes
-   * this from the raw event). When set, a relayed redaction or `m.replace`
-   * edit is dispatched only when the target's author is the caller's own
-   * actor. Anything else, including an unknown target, is refused with
+   * this from the raw event). A relayed redaction or `m.replace` edit is
+   * dispatched only when the target's author is the caller's own actor.
+   * Anything else, including an unknown target, is refused with
    * `403 not-event-owner`; a throwing resolver is `503`. Redacting other
    * people's events belongs to `createMatrixModerationHandler`.
-   *
-   * Optional for backward compatibility. Without it the package cannot tell
-   * who wrote the target, and `authorize` must make that check itself.
    */
-  resolveEventActor?(
+  resolveEventActor(
     target: Readonly<{ roomId: string; eventId: string }>
   ): string | null | undefined | Promise<string | null | undefined>;
   actorContentField?: string;
@@ -250,6 +247,11 @@ export function createMatrixEnforcedSendHandler(
       'createMatrixEnforcedSendHandler requires authorize and dispatch'
     );
   }
+  if (typeof options.resolveEventActor !== 'function') {
+    throw new Error(
+      'createMatrixEnforcedSendHandler requires resolveEventActor'
+    );
+  }
   if (!Array.isArray(options.controls) || options.controls.length === 0) {
     throw new Error(
       'createMatrixEnforcedSendHandler requires at least one control'
@@ -295,29 +297,9 @@ export function createMatrixEnforcedSendHandler(
       return res.status(503).json({ error: 'matrix-identity-unavailable' });
     }
     const event: MatrixOutboundEvent = { callerId, actor, ...parsed };
-
-    // Ownership: a member may redact or edit only their own events here.
-    if (options.resolveEventActor) {
-      const targetId = changedEventOf(event);
-      if (targetId === null) {
-        return res.status(400).json({ error: 'invalid-matrix-event' });
-      }
-      if (targetId !== undefined) {
-        let owner: string | null | undefined;
-        try {
-          owner = await options.resolveEventActor({
-            roomId: event.roomId,
-            eventId: targetId,
-          });
-        } catch {
-          return res
-            .status(503)
-            .json({ error: 'matrix-event-owner-unavailable' });
-        }
-        if (typeof owner !== 'string' || owner !== actor.id) {
-          return res.status(403).json({ error: 'not-event-owner' });
-        }
-      }
+    const targetId = changedEventOf(event);
+    if (targetId === null) {
+      return res.status(400).json({ error: 'invalid-matrix-event' });
     }
 
     let authorization: MatrixEnforcementDecision;
@@ -330,6 +312,24 @@ export function createMatrixEnforcedSendHandler(
       return res
         .status(authorization.status ?? 403)
         .json({ error: authorization.error ?? 'forbidden' });
+    }
+
+    // Ownership: a member may redact or edit only their own events here (checked after room authorization).
+    if (targetId !== undefined) {
+      let owner: string | null | undefined;
+      try {
+        owner = await options.resolveEventActor({
+          roomId: event.roomId,
+          eventId: targetId,
+        });
+      } catch {
+        return res
+          .status(503)
+          .json({ error: 'matrix-event-owner-unavailable' });
+      }
+      if (typeof owner !== 'string' || owner !== actor.id) {
+        return res.status(403).json({ error: 'not-event-owner' });
+      }
     }
 
     for (const control of options.controls) {

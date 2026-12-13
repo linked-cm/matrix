@@ -112,6 +112,25 @@ export async function fetchMatrixSession(
   return res.json();
 }
 
+function resolveActorFromContent(
+  transportSender: string,
+  content: Record<string, unknown>,
+  config: MatrixNamespaceConfig,
+  bots: Set<string>
+): { sender: string; actor?: { id: string; name?: unknown } } {
+  const stampedActor = bots.has(transportSender)
+    ? (content[config.actorContentField] as unknown)
+    : undefined;
+  const actor =
+    stampedActor &&
+    typeof stampedActor === 'object' &&
+    !Array.isArray(stampedActor) &&
+    typeof (stampedActor as { id?: unknown }).id === 'string'
+      ? (stampedActor as { id: string; name?: unknown })
+      : undefined;
+  return { sender: actor?.id ?? transportSender, actor };
+}
+
 function snapshotRoom(
   room: any,
   myMxid: string,
@@ -126,9 +145,8 @@ function snapshotRoom(
     ?.getStateEvents?.('m.space.parent')?.[0]
     ?.getStateKey?.();
   const power = get('m.room.power_levels')?.getContent?.();
-  const events: TimelineItem[] = (
-    room.getLiveTimeline?.()?.getEvents?.() ?? []
-  ).map((ev: any): TimelineItem => {
+  const liveEvents = room.getLiveTimeline?.()?.getEvents?.() ?? [];
+  const events: TimelineItem[] = liveEvents.map((ev: any): TimelineItem => {
     const transportSender = ev.getSender?.() ?? '';
     // The event's OWN content, never the SDK's replacement: matrix-js-sdk
     // applies an m.replace whenever the transport senders match, which in a
@@ -138,17 +156,12 @@ function snapshotRoom(
       ...(ev.getOriginalContent?.() ?? ev.getContent?.() ?? {}),
       ...(ev.event?.redacts ? { redacts: ev.event.redacts } : {}),
     };
-    const stampedActor = bots.has(transportSender)
-      ? (content[config.actorContentField] as unknown)
-      : undefined;
-    const actor =
-      stampedActor &&
-      typeof stampedActor === 'object' &&
-      !Array.isArray(stampedActor) &&
-      typeof (stampedActor as { id?: unknown }).id === 'string'
-        ? (stampedActor as { id: string; name?: unknown })
-        : undefined;
-    const sender = actor?.id ?? transportSender;
+    const { sender, actor } = resolveActorFromContent(
+      transportSender,
+      content,
+      config,
+      bots
+    );
     return {
       id: ev.getId?.() ?? '',
       sender,
@@ -161,6 +174,51 @@ function snapshotRoom(
       content,
     };
   });
+  // When the homeserver bundles a latest m.replace whose own event fell outside
+  // the live timeline window, include it as a TimelineItem so `toMessages` can
+  // still apply own-edits while rejecting foreign ones by resolved actor.
+  const seenIds = new Set(events.map((item) => item.id).filter(Boolean));
+  for (const ev of liveEvents) {
+    if (ev.isRedacted?.()) continue;
+    const bundled =
+      ev.getServerAggregatedRelation?.('m.replace') ??
+      ev.getUnsigned?.()?.['m.relations']?.['m.replace'];
+    if (
+      !bundled ||
+      typeof bundled !== 'object' ||
+      typeof bundled.event_id !== 'string' ||
+      !bundled.event_id ||
+      seenIds.has(bundled.event_id)
+    ) {
+      continue;
+    }
+    const bundledContent =
+      bundled.content && typeof bundled.content === 'object'
+        ? (bundled.content as Record<string, unknown>)
+        : {};
+    const transportSender = typeof bundled.sender === 'string' ? bundled.sender : '';
+    const { sender, actor } = resolveActorFromContent(
+      transportSender,
+      bundledContent,
+      config,
+      bots
+    );
+    seenIds.add(bundled.event_id);
+    events.push({
+      id: bundled.event_id,
+      sender,
+      senderName:
+        typeof actor?.name === 'string'
+          ? actor.name
+          : room.getMember?.(sender)?.name,
+      ts:
+        typeof bundled.origin_server_ts === 'number'
+          ? bundled.origin_server_ts
+          : (ev.getTs?.() ?? 0),
+      type: typeof bundled.type === 'string' ? bundled.type : 'm.room.message',
+      content: bundledContent,
+    });
+  }
   // Typing: matrix-js-sdk keeps `member.typing` current from m.typing EDUs; the
   // pure mapping filters the viewer/bots and resolves display names.
   const typingNames = typingNamesOf(
