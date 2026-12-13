@@ -67,9 +67,9 @@ async function project(viewer: string, events: Record<string, unknown>[], bundle
   const mapper = client.getEventMapper();
   let mapped: sdk.MatrixEvent[];
   if (bundled) {
-    // Server-bundled edit on the target (the homeserver bundles it because transport senders match).
+    // Server-bundled edit on the target (without the edit event itself in the live timeline).
     const [target, edit] = events;
-    mapped = [mapper({ ...target, unsigned: { 'm.relations': { 'm.replace': edit } } } as never), mapper(edit as never)];
+    mapped = [mapper({ ...target, unsigned: { 'm.relations': { 'm.replace': edit } } } as never)];
   } else {
     mapped = events.map((e) => mapper(e as never));
   }

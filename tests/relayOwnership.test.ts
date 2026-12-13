@@ -152,12 +152,22 @@ describe('relay route refuses changes to other people\'s events (M2)', () => {
     expect(resolveEventActor).not.toHaveBeenCalled();
   });
 
-  it('control: without resolveEventActor the route behaves as before (host authorize decides)', async () => {
-    const { handler, dispatch } = handlerFor(MALLORY, { resolveEventActor: undefined });
+  it('runs authorize before resolveEventActor so non-members never probe event authorship', async () => {
+    const resolveEventActor = vi.fn(() => ALICE.id);
+    const { handler, dispatch } = handlerFor(MALLORY, {
+      authorize: () => ({ allowed: false, status: 403, error: 'not-a-room-member' }),
+      resolveEventActor,
+    });
     const res = mockRes();
     await handler({ body: redaction('$alice-event') }, res);
-    expect(res.body).toEqual({ event_id: '$relayed' });
-    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(res.statusCode).toBe(403);
+    expect(res.body).toEqual({ error: 'not-a-room-member' });
+    expect(resolveEventActor).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('fails closed at construction when resolveEventActor is omitted', () => {
+    expect(() => handlerFor(MALLORY, { resolveEventActor: undefined })).toThrow(/resolveEventActor/);
   });
 
   it("control: a moderator's authorized redaction still works through the moderation route", async () => {
@@ -203,8 +213,8 @@ describe('relay route refuses an actor stamp at any depth (PR 17 review F2)', ()
     expect(dispatch).not.toHaveBeenCalled();
   });
 
-  it('refuses a stamp nested in arrays, with or without resolveEventActor', async () => {
-    const { handler, dispatch } = handlerFor(MALLORY, { resolveEventActor: undefined });
+  it('refuses a stamp nested in arrays', async () => {
+    const { handler, dispatch } = handlerFor(MALLORY);
     const res = mockRes();
     await handler(
       { body: { roomId: ROOM, eventType: 'org.example.card', content: { items: [{ deep: [{ 'cm.linked.actor': ALICE }] }] } } },

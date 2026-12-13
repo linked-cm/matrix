@@ -348,12 +348,19 @@ export async function revokeMatrixSessions(
   const { asToken, mxid } = await revocationTarget(webId, config);
   revoking.set(mxid, (revoking.get(mxid) ?? 0) + 1);
   try {
-    await revokeCall('/logout/all', asToken, mxid, 'POST');
+    let firstError: unknown;
+    try {
+      await revokeCall('/logout/all', asToken, mxid, 'POST');
+    } catch (error) {
+      firstError = error;
+    }
     const raced = [...(mintsInFlight.get(mxid) ?? [])];
     if (raced.length) {
       await Promise.allSettled(raced);
       await revokeCall('/logout/all', asToken, mxid, 'POST');
+      firstError = undefined;
     }
+    if (firstError !== undefined) throw firstError;
   } finally {
     const left = (revoking.get(mxid) ?? 1) - 1;
     if (left > 0) revoking.set(mxid, left);
