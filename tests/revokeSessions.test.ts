@@ -145,6 +145,10 @@ describe('revocation follow-ups (PR 17 review F4-F6)', () => {
     vi.stubEnv('MATRIX_AS_TOKEN', 'as-token');
     let releaseRegister!: () => void;
     const registerGate = new Promise<void>((resolve) => (releaseRegister = resolve));
+    let markRegisterStarted!: () => void;
+    const registerStarted = new Promise<void>((resolve) => (markRegisterStarted = resolve));
+    let markFirstLogoutDone!: () => void;
+    const firstLogoutDone = new Promise<void>((resolve) => (markFirstLogoutDone = resolve));
     const logouts: number[] = [];
     let step = 0;
     vi.stubGlobal(
@@ -152,18 +156,22 @@ describe('revocation follow-ups (PR 17 review F4-F6)', () => {
       vi.fn(async (url: unknown) => {
         const path = String(url);
         if (path.includes('/register')) {
+          markRegisterStarted();
           await registerGate;
           step += 1;
           return new Response(JSON.stringify({ access_token: 'raced-token', device_id: 'RACE' }), { status: 200 });
         }
-        if (path.includes('/logout/all')) logouts.push(step);
+        if (path.includes('/logout/all')) {
+          logouts.push(step);
+          markFirstLogoutDone();
+        }
         return new Response('{}', { status: 200 });
       })
     );
     const inFlight = ensureMatrixSession(WEB_ID, config(4));
-    await Promise.resolve();
+    await registerStarted;
     const revocation = revokeMatrixSessions(WEB_ID, config(4));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await firstLogoutDone;
     await expect(ensureMatrixSession(WEB_ID, config(4))).rejects.toThrow(/being revoked/);
     releaseRegister();
     await expect(inFlight).resolves.toMatchObject({ accessToken: 'raced-token' });
@@ -185,6 +193,10 @@ describe('revocation follow-ups (PR 17 review F4-F6)', () => {
     vi.stubEnv('MATRIX_AS_TOKEN', 'as-token');
     let releaseRegister!: () => void;
     const registerGate = new Promise<void>((resolve) => (releaseRegister = resolve));
+    let markRegisterStarted!: () => void;
+    const registerStarted = new Promise<void>((resolve) => (markRegisterStarted = resolve));
+    let markFirstLogoutDone!: () => void;
+    const firstLogoutDone = new Promise<void>((resolve) => (markFirstLogoutDone = resolve));
     let registered = false;
     const logoutResults: number[] = [];
     vi.stubGlobal(
@@ -192,6 +204,7 @@ describe('revocation follow-ups (PR 17 review F4-F6)', () => {
       vi.fn(async (url: unknown) => {
         const path = String(url);
         if (path.includes('/register')) {
+          markRegisterStarted();
           await registerGate;
           registered = true;
           return new Response(JSON.stringify({ access_token: 'raced-token', device_id: 'D1' }), { status: 200 });
@@ -199,6 +212,7 @@ describe('revocation follow-ups (PR 17 review F4-F6)', () => {
         if (path.includes('/logout/all')) {
           const status = registered ? 200 : 404;
           logoutResults.push(status);
+          if (!registered) markFirstLogoutDone();
           return new Response(
             registered ? '{}' : JSON.stringify({ errcode: 'M_NOT_FOUND', error: 'User not found' }),
             { status }
@@ -208,9 +222,9 @@ describe('revocation follow-ups (PR 17 review F4-F6)', () => {
       })
     );
     const inFlight = ensureMatrixSession(WEB_ID, config(6));
-    await Promise.resolve();
+    await registerStarted;
     const revocation = revokeMatrixSessions(WEB_ID, config(6));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await firstLogoutDone;
     releaseRegister();
     await expect(inFlight).resolves.toMatchObject({ accessToken: 'raced-token' });
     await expect(revocation).resolves.toMatchObject({ mxid: expect.any(String) });
