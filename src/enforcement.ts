@@ -7,6 +7,8 @@ export interface MatrixEnforcementSession {
   sendRoute: string;
   /** Trusted logical-author field stamped by the relay. */
   actorContentField?: string;
+  /** Allow end-to-end encrypted rooms to send and redact directly via client Megolm encryption. */
+  allowDirectEncryptedRooms?: boolean;
 }
 
 export interface MatrixEnforcementRequirement {

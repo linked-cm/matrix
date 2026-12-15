@@ -348,6 +348,18 @@ export async function createMatrixMessaging(
       return;
     }
     const room = snapshotsById.get(threadId);
+    if (enforcement.allowDirectEncryptedRooms && room?.encrypted) {
+      if (
+        eventType === 'm.room.redaction' &&
+        typeof content.redacts === 'string' &&
+        content.redacts
+      ) {
+        await client.redactEvent(threadId as any, content.redacts as any);
+      } else {
+        await client.sendEvent(threadId as any, eventType as any, content as any);
+      }
+      return;
+    }
     if (
       !room ||
       typeof room.myLevel !== 'number' ||
