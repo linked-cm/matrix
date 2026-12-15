@@ -180,5 +180,29 @@ describe('relay enforcement contract', () => {
     expect(() =>
       assertMatrixEnforcement(session, { policyId: 'peace-safety-v1' })
     ).not.toThrow();
+
+    expect(() =>
+      assertMatrixEnforcement(
+        { enforcement: { ...session.enforcement, sendRoute: '   ' } },
+        true
+      )
+    ).toThrow(/required but unavailable/);
+    expect(() =>
+      assertMatrixEnforcement(
+        { enforcement: { ...session.enforcement, policyId: '   ' } },
+        true
+      )
+    ).toThrow(/required but unavailable/);
+    expect(() =>
+      assertMatrixEnforcement(
+        {
+          enforcement: {
+            ...session.enforcement,
+            allowDirectEncryptedRooms: 'false' as any,
+          },
+        },
+        true
+      )
+    ).toThrow(/allowDirectEncryptedRooms must be boolean/);
   });
 });

@@ -210,12 +210,16 @@ export function createMatrixSessionHandler(
     const enforcement = options.enforcement;
     if (
       enforcement.mode !== 'relay' ||
-      !enforcement.policyId?.trim() ||
-      !enforcement.sendRoute?.trim() ||
+      typeof enforcement.policyId !== 'string' ||
+      !enforcement.policyId.trim() ||
+      typeof enforcement.sendRoute !== 'string' ||
+      !enforcement.sendRoute.trim() ||
+      (enforcement.allowDirectEncryptedRooms !== undefined &&
+        typeof enforcement.allowDirectEncryptedRooms !== 'boolean') ||
       typeof enforcement.assertActive !== 'function'
     ) {
       throw new Error(
-        'Matrix enforcement requires mode relay, policyId, sendRoute, and assertActive'
+        'Matrix enforcement requires mode relay, policyId, sendRoute, boolean allowDirectEncryptedRooms, and assertActive'
       );
     }
   }
