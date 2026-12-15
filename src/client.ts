@@ -112,6 +112,13 @@ export async function fetchMatrixSession(
   return res.json();
 }
 
+const MEGOLM_ALGORITHM = 'm.megolm.v1.aes-sha2';
+
+function isValidMegolmRoom(room: any): boolean {
+  const enc = room?.currentState?.getStateEvents?.('m.room.encryption', '');
+  return enc?.getContent?.()?.algorithm === MEGOLM_ALGORITHM;
+}
+
 function resolveActorFromContent(
   transportSender: string,
   content: Record<string, unknown>,
@@ -233,7 +240,7 @@ function snapshotRoom(
     name: room.name ?? room.roomId,
     isSpace: createType === 'm.space',
     parentId: parent,
-    encrypted: !!get('m.room.encryption'),
+    encrypted: isValidMegolmRoom(room),
     marker,
     postLevel: power?.events_default,
     myLevel: power?.users?.[myMxid] ?? power?.users_default ?? 0,
@@ -274,9 +281,12 @@ export async function createMatrixMessaging(
     userId: session.mxid,
     deviceId: session.deviceId,
   });
+  let cryptoReady = false;
   try {
     await (client as any).initRustCrypto?.();
+    cryptoReady = Boolean((client as any).getCrypto?.());
   } catch (cause) {
+    cryptoReady = false;
     console.warn(
       '[matrix] crypto unavailable — encrypted rooms stay closed:',
       cause
@@ -327,6 +337,8 @@ export async function createMatrixMessaging(
   client.on('Room.redaction' as any, reproject);
   client.on('Room.name' as any, reproject);
   client.on('RoomState.events' as any, reproject);
+  client.on('Event.decrypted' as any, reproject);
+  client.on('Room.localEchoUpdated' as any, reproject);
   // Live signals : member typing flips + receipt updates (ours echoed back
   // recomputes getUnreadNotificationCount) must reproject like timeline ticks.
   client.on('RoomMember.typing' as any, reproject);
@@ -348,16 +360,61 @@ export async function createMatrixMessaging(
       return;
     }
     const room = snapshotsById.get(threadId);
-    if (enforcement.allowDirectEncryptedRooms && room?.encrypted) {
-      if (
-        eventType === 'm.room.redaction' &&
-        typeof content.redacts === 'string' &&
-        content.redacts
-      ) {
-        await client.redactEvent(threadId as any, content.redacts as any);
-      } else {
-        await client.sendEvent(threadId as any, eventType as any, content as any);
+    if (enforcement.allowDirectEncryptedRooms === true && room?.encrypted) {
+      if (!cryptoReady || !(client as any).getCrypto?.()) {
+        throw new Error('matrix crypto unavailable for encrypted room');
       }
+      const liveRoom = client.getRoom?.(threadId);
+      const sdkEncrypted =
+        typeof (client as any).isRoomEncrypted === 'function'
+          ? (client as any).isRoomEncrypted(threadId) === true
+          : true;
+      if (!liveRoom || !isValidMegolmRoom(liveRoom) || !sdkEncrypted) {
+        throw new Error('matrix room is not validly encrypted');
+      }
+      if (
+        typeof room.myLevel !== 'number' ||
+        typeof room.postLevel !== 'number' ||
+        room.myLevel < room.postLevel
+      ) {
+        throw new Error('matrix encrypted room is relay-locked');
+      }
+      if (eventType === 'm.room.encrypted') {
+        throw new Error('cannot send raw m.room.encrypted');
+      }
+      if (
+        typeof content.url === 'string' &&
+        content.url.startsWith('mxc://')
+      ) {
+        throw new Error(
+          'unencrypted media into encrypted rooms is not supported'
+        );
+      }
+      if (eventType === 'm.room.redaction') {
+        if (typeof content.redacts !== 'string' || !content.redacts.trim()) {
+          throw new Error('matrix redaction requires a target event id');
+        }
+        await client.redactEvent(threadId as any, content.redacts as any);
+        reproject();
+        return;
+      }
+      const res = (await client.sendEvent(
+        threadId as any,
+        eventType as any,
+        content as any
+      )) as { event_id?: unknown } | undefined;
+      if (typeof res?.event_id === 'string' && res.event_id) {
+        const echoes = localEchoesByThread.get(threadId) ?? [];
+        echoes.push({
+          id: res.event_id,
+          sender: session.mxid,
+          ts: Date.now(),
+          type: eventType,
+          content,
+        });
+        localEchoesByThread.set(threadId, echoes);
+      }
+      reproject();
       return;
     }
     if (
@@ -453,9 +510,10 @@ export async function createMatrixMessaging(
     // refuse. Skill gating (skills/*.available) prevents reaching this; the guard is
     // defense-in-depth for any future non-skill caller.
     sendMedia: (threadId, upload) => {
-      if (snapshotsById.get(threadId)?.encrypted) {
+      const targetRoom = snapshotsById.get(threadId);
+      if (!targetRoom || targetRoom.encrypted) {
         console.warn(
-          '[matrix] media into encrypted rooms is not supported yet — dropped'
+          '[matrix] media into encrypted or unprojected rooms is not supported yet — dropped'
         );
         return;
       }
