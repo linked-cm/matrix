@@ -1,5 +1,11 @@
 # @linked.cm/matrix
 
+## 3.1.0
+
+### Minor Changes
+
+- [#21](https://github.com/linked-cm/matrix/pull/21) [`d579582`](https://github.com/linked-cm/matrix/commit/d579582548e738bf3fdc83c87c8291ca9b463c33) Thanks [@carlenmy](https://github.com/carlenmy)! - Add `allowDirectEncryptedRooms` flag to `MatrixEnforcementSession` so encrypted rooms send and redact directly via E2EE while unencrypted rooms remain strictly relay-locked.
+
 ## 3.0.0
 
 ### Major Changes
