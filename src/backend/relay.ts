@@ -348,10 +348,12 @@ const ensureLevel = (ctx: RelayContext, eventType: string): Promise<'ready' | 'f
 /** Drop the relay identity's entry; `true` when there was one. */
 const dropLevel = (asToken: string, roomId: string, ra: string): Promise<boolean> =>
   rewriteLevels(asToken, roomId, (levels, replacing): LevelPlan<boolean> => {
-    if (!replacing && !own(levels.users, ra)) return { done: false };
+    // A mute (at or below users_default) stays, so a later join cannot lift it.
+    const muted = own(levels.users, ra) && isLevel(levels.users[ra]) && (levels.users[ra] as number) <= levels.usersDefault;
+    if (!replacing && (!own(levels.users, ra) || muted)) return { done: false };
     const users = { ...levels.users };
-    delete users[ra];
-    return { write: { ...levels.content, users }, result: true };
+    if (!muted) delete users[ra];
+    return { write: { ...levels.content, users }, result: !muted };
   });
 
 // ── the relay identity ──────────────────────────────────────────────────────
@@ -466,6 +468,13 @@ async function ensureRelayIdentity(
     remember(ready, key, true);
     return outcome;
   });
+}
+
+/** A bot-sent original is the caller's only when its author stamp names them. */
+async function stampedByCaller(ctx: RelayContext, content: unknown): Promise<boolean> {
+  const stamp = isRecord(content) ? content[ctx.options.actorContentField ?? DEFAULT_MATRIX_ACTOR_FIELD] : undefined;
+  const id = isRecord(stamp) && typeof stamp.id === 'string' ? stamp.id : undefined;
+  return !!id && (sameWebId(id, ctx.webId) || id === (await matrixMxidFor(ctx.webId, ctx.config)));
 }
 
 async function deliver(ctx: RelayContext, input: MatrixRelayIdentitySend, redacts: string | undefined, asRelay: boolean): Promise<string> {
@@ -587,8 +596,9 @@ async function send(
     const sender = original.json?.sender;
     if (!path) {
       if (sender === ctx.ra) path = 'relay-identity';
-      else if (typeof sender === 'string' && sender === (await botMxid(ctx.asToken))) path = 'bot-original';
-      else {
+      else if (typeof sender === 'string' && sender === (await botMxid(ctx.asToken)) && (await stampedByCaller(ctx, original.json?.content))) {
+        path = 'bot-original';
+      } else {
         throw new MatrixRelayIdentityError('not-own-event', 'Matrix relay identity: the original was sent by someone else', {
           step: 'original',
         });

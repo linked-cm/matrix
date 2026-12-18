@@ -822,3 +822,23 @@ describe('the host can map a relay identity back to its person', () => {
     expect(hs.accountData(RA, 'cm.linked.webid')).toEqual({ webId: ALICE });
   });
 });
+
+describe('pr-review findings', () => {
+  const redact = (webId: string, target: string, txnId: string) => ({
+    ...post(webId, '', '', txnId),
+    eventType: 'm.room.redaction',
+    content: { redacts: target },
+  });
+
+  it("a bot-sent original stamped with someone else is not-own-event; nothing is sent (control: the caller's own)", async () => {
+    const { hs, room } = setup();
+    const bobs = hs.botPost(ROOM, { body: 'bob old', [ACTOR]: { id: B } });
+    const unstamped = hs.botPost(ROOM, { body: 'no stamp' });
+    for (const target of [bobs, unstamped]) {
+      await expect(sendAsRelayIdentity(redact(ALICE, target, `r${target}`), config, allow)).rejects.toMatchObject({ kind: 'not-own-event' });
+    }
+    expect(room.events.filter((e) => e.type === 'm.room.redaction')).toEqual([]);
+    const alices = hs.botPost(ROOM, { body: 'alice old', [ACTOR]: { id: ALICE } });
+    expect(await sendAsRelayIdentity(redact(ALICE, alices, 'r1'), config, allow)).toMatchObject({ sender: BOT, via: 'bot-original' });
+  });
+});

@@ -203,6 +203,19 @@ describe('removeRelayIdentityFromRoom', () => {
     expect(hs.requests.slice(writes).every((r) => r.method === 'GET')).toBe(true);
   });
 
+  it('a muted relay identity keeps its mute through removal, so a later join cannot lift it (control: an unmuted one is dropped)', async () => {
+    const { room } = setup();
+    await sendAsRelayIdentity(post('a', 't1'), config, allow);
+    await sendAsRelayIdentity(post('b', 't2', BOB, B), config, allow);
+    room.levels.users[RA] = 0; // a moderator mutes Alice
+    expect(await removeRelayIdentityFromRoom(ALICE, ROOM, config)).toEqual({ relayMxid: RA, kicked: true, levelRemoved: false });
+    expect(room.levels.users[RA]).toBe(0);
+    await expect(sendAsRelayIdentity(post('c', 't3'), config, allow)).rejects.toMatchObject({ kind: 'forbidden' });
+    expect(room.levels.users[RA]).toBe(0);
+    expect(await removeRelayIdentityFromRoom(BOB, ROOM, config)).toEqual({ relayMxid: RB, kicked: true, levelRemoved: true });
+    expect(room.levels.users[RB]).toBeUndefined();
+  });
+
   it('an invited relay identity is kicked; a banned one stays banned', async () => {
     const { room } = setup();
     room.members.set(RA, 'invite');
