@@ -14,7 +14,7 @@ import {
 } from './identity.js';
 import type { MatrixEnforcementSession } from '../enforcement.js';
 import { isRelayIdentityLocalpart } from '../mxid.js';
-import { hs, missingRelayRecorder, RELAY_RECORDER_REQUIRED } from './bridge.js';
+import { homeserverTimeout, hs, missingRelayRecorder, RELAY_RECORDER_REQUIRED } from './bridge.js';
 import { assertMatrixIdDerivation } from './mxid.js';
 
 /** Enough of an incoming request for the session route. Only `body` is read. */
@@ -282,7 +282,7 @@ export function createMatrixSessionHandler(
         const ended =
           typeof identity.accessToken === 'string' &&
           (
-            await hs('/logout', {}, identity.accessToken).catch(() => ({
+            await hs('/logout', {}, identity.accessToken, '', 'POST', homeserverTimeout(config?.homeserverTimeoutMs ?? options.homeserverTimeoutMs)).catch(() => ({
               ok: false,
             }))
           ).ok;

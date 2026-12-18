@@ -1068,3 +1068,42 @@ describe('request timeouts are opt-in outside relay identities', () => {
     expect(hs.fetchMock.mock.calls.every(([, init]) => (init as RequestInit).signal instanceof AbortSignal)).toBe(true);
   });
 });
+
+describe('shared redaction attempts, host check timeout, recorder cache', () => {
+  it('two concurrent redactions with one txnId and one target land once (control: a different target is invalid)', async () => {
+    const { room } = setup();
+    const original = await sendAsRelayIdentity(post(ALICE, A, 'x', 't0'), config, allow);
+    const other = await sendAsRelayIdentity(post(ALICE, A, 'y', 't9'), config, allow);
+    const redact = (target: string) => ({ ...post(ALICE, A, '', 'R'), eventType: 'm.room.redaction', content: { redacts: target } });
+    const [one, two, three] = await Promise.allSettled([
+      sendAsRelayIdentity(redact(original.eventId), config, allow),
+      sendAsRelayIdentity(redact(original.eventId), config, allow),
+      sendAsRelayIdentity(redact(other.eventId), config, allow),
+    ]);
+    expect(one).toMatchObject({ status: 'fulfilled' });
+    expect(two).toEqual(one);
+    expect(three).toMatchObject({ status: 'rejected', reason: { kind: 'invalid' } });
+    expect(room.events.filter((e) => e.type === 'm.room.redaction')).toHaveLength(1);
+  });
+
+  it('a hung mayJoin is forbidden after the timeout and frees the queue (control: an answering one)', async () => {
+    const { room } = setup();
+    const quick = { ...config, homeserverTimeoutMs: 50 };
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), quick, { mayJoin: () => new Promise<boolean>(() => undefined) })).rejects.toMatchObject({
+      kind: 'forbidden',
+      step: 'invite',
+    });
+    expect((await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), quick, allow)).sender).toBe(RA);
+    expect(room.events).toHaveLength(1);
+  });
+
+  it('a recorder built per call records once per relay identity in the process', async () => {
+    const { hs } = setup();
+    const recorded: string[] = [];
+    for (const n of [1, 2, 3]) {
+      await sendAsRelayIdentity(post(ALICE, A, `m${n}`, `t${n}`), { ...config, recordRelayIdentity: async (_w, ra) => void recorded.push(ra) }, allow);
+    }
+    expect(recorded).toEqual([RA]);
+    expect(hs.requests.filter((r) => r.path === '/register')).toHaveLength(1);
+  });
+});

@@ -33,7 +33,7 @@ dispatch: async (event) => {
       roomId: event.roomId,
       eventType: event.eventType,
       content: event.content,
-      txnId: event.transactionId!, // the client's id: a retry must reuse it
+      txnId: event.transactionId!, // required: without it the call is invalid; a retry must reuse it
       displayName: event.actor.name,
     },
     { ...bridgeConfig, relayIdentities: true, recordRelayIdentity: host.recordRelayIdentity },
@@ -83,8 +83,9 @@ A `txnId` is bound to its event: reusing it for another event is `invalid`. A
 retry keeps the sender chosen first, and the homeserver deduplicates
 masqueraded sends per sender, so it lands once. Redactions are not
 deduplicated, so a redaction first checks whether its target is already
-redacted. Relay-identity requests time out after `homeserverTimeoutMs`
-(default 10 s); main-account calls time out only when it is set.
+redacted. Relay-identity requests, the host's `mayJoin`, and ignore calls with
+`relayIdentities` on time out after `homeserverTimeoutMs` (default 10 s); other
+main-account calls time out only when it is set.
 
 ## Leaving a room
 
@@ -92,14 +93,16 @@ redacted. Relay-identity requests time out after `homeserverTimeoutMs`
 its levels entry, with the same serialization and read-back. A mute (an entry
 at or below `users_default`) is kept, so a later join cannot lift it. It is
 idempotent, and it waits for a send that is joining the relay identity to that
-room. Call it when the person leaves or is removed.
+room. Call it when the person leaves or is removed, once `mayJoin` returns false
+for them, so a send in flight cannot re-join.
 
 ## Ignores and authorship
 
 With `relayIdentities: true` on the bridge config, `setMatrixIgnore`,
 `reconcileMatrixIgnores` and `ignoredWebIdsFor` name each counterpart's main id
 and relay identity, with every guarantee of the ignore paths. An unblock always
-lifts both, so turning the option off and reconciling leaves nothing behind.
+lifts both. With the option off, a relay id already named for someone still
+blocked stays named.
 
 Clients and the backend trust the stamp on a relay identity's event only when
 given `relayIdentityServer` (`createMatrixMessaging`, `useMatrixTransport`,

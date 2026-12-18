@@ -159,8 +159,7 @@ function canonical(value: unknown): string {
 
 // ── process-local state ─────────────────────────────────────────────────────
 const bots = new Map<string, string>(); // as_token → bot MXID
-// Relay identities registered and recorded, per host recorder (a second config records again).
-let registered = new WeakMap<object, Map<string, true>>();
+const registered = new Map<string, true>(); // `${server}\n${ra}`: registered and recorded
 const displayNames = new Map<string, string>();
 const ready = new Map<string, true>(); // `${room}\n${ra}`: joined with a sufficient level
 const exclusiveRuns = new Map<string, Promise<unknown>>(); // one ensure or removal per room and identity
@@ -169,7 +168,7 @@ type Path = MatrixRelayIdentitySendResult['via'];
 // Per txn: the event it was used for, and the sender chosen before the send.
 const paths = new Map<string, { path: Path; eventType: string; target: string | undefined }>();
 // Continuwuity deduplicates send txnIds per sender, not redactions: a redaction in flight is shared.
-const redactions = new Map<string, Promise<MatrixRelayIdentitySendResult>>();
+const redactions = new Map<string, { target: string | undefined; attempt: Promise<MatrixRelayIdentitySendResult> }>();
 
 async function botMxid(hsTarget: HsTarget): Promise<string> {
   const known = bots.get(hsTarget.token);
@@ -367,9 +366,8 @@ interface RelayContext {
  */
 async function ensureRegistered(ctx: RelayContext): Promise<void> {
   const { hsTarget, ra, config } = ctx;
-  const recorded = registered.get(config.recordRelayIdentity!) ?? new Map<string, true>();
-  registered.set(config.recordRelayIdentity!, recorded);
-  if (recorded.has(ra)) return;
+  const done = `${config.serverName}\n${ra}`;
+  if (registered.has(done)) return;
   const result = await call('register', 'POST', '/register', hsTarget, undefined, {
     type: 'm.login.application_service',
     username: ctx.localpart,
@@ -396,7 +394,7 @@ async function ensureRegistered(ctx: RelayContext): Promise<void> {
   } catch (cause) {
     throw new MatrixRelayIdentityError('refused', 'Matrix relay identity: the host could not record it', { step: 'register', cause });
   }
-  remember(recorded, ra, true);
+  remember(registered, done, true);
 }
 
 /** Cosmetic: a failure is logged and tried again next time. */
@@ -420,7 +418,11 @@ async function membershipOf(hsTarget: HsTarget, roomId: string, ra: string): Pro
 async function askMayJoin(ctx: RelayContext): Promise<void> {
   let allowed: unknown;
   try {
-    allowed = await ctx.options.mayJoin({ webId: ctx.webId, roomId: ctx.roomId, relayMxid: ctx.ra });
+    // A hung host check must not hold this room and identity's queue.
+    allowed = await Promise.race([
+      ctx.options.mayJoin({ webId: ctx.webId, roomId: ctx.roomId, relayMxid: ctx.ra }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('mayJoin timed out')), ctx.hsTarget.timeoutMs).unref?.()),
+    ]);
   } catch (cause) {
     throw forbidden('the host membership check failed', 'invite', cause);
   }
@@ -538,11 +540,9 @@ function validate(input: MatrixRelayIdentitySend, options: MatrixRelayIdentityOp
 
 /**
  * Privileged server primitive: send one timeline event as the relay identity
- * of `webId`, a WebID the host has authenticated. Never a silent send as the
- * wrong identity: every failure throws `MatrixRelayIdentityError` before the
- * send, and the one fallback, the bot when the room's levels are full, is
- * chosen before the send and reported in `via`. Edits and redactions go as
- * their original's sender. See docs/relay-identities.md.
+ * of `webId`, a WebID the host has authenticated. Never sends as the wrong
+ * identity; the one fallback (the bot, when levels are full) is chosen before
+ * the send and reported in `via`. See docs/relay-identities.md.
  */
 export async function sendAsRelayIdentity(
   input: MatrixRelayIdentitySend,
@@ -563,13 +563,16 @@ export async function sendAsRelayIdentity(
   const key = `${config.serverName}\n${input.roomId}\n${ra}\n${input.txnId}`;
   if (input.eventType !== REDACTION) return send(ctx, input, checked.target, key);
   const running = redactions.get(key);
-  if (running) return running;
+  if (running) {
+    if (running.target !== checked.target) throw invalid('this txnId was used for another event');
+    return running.attempt;
+  }
   const attempt = send(ctx, input, checked.target, key);
-  redactions.set(key, attempt);
+  redactions.set(key, { target: checked.target, attempt });
   try {
     return await attempt;
   } finally {
-    if (redactions.get(key) === attempt) redactions.delete(key);
+    if (redactions.get(key)?.attempt === attempt) redactions.delete(key);
   }
 }
 
@@ -683,6 +686,5 @@ export async function removeRelayIdentityFromRoom(
 
 /** @internal Tests only: forget this process's caches. */
 export function resetRelayIdentityCachesForTests(): void {
-  for (const map of [bots, displayNames, ready, exclusiveRuns, levelQueues, paths, redactions]) map.clear();
-  registered = new WeakMap();
+  for (const map of [bots, registered, displayNames, ready, exclusiveRuns, levelQueues, paths, redactions]) map.clear();
 }
