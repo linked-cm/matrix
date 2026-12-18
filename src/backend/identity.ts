@@ -197,9 +197,8 @@ async function mintSession(
 
   if (config.ignoredWebIdsFor) {
     try {
-      const ignoredWebIds = await config.ignoredWebIdsFor(webId);
-      // The account was just registered or logged in, so no existence probe.
-      const result = await reconcileMatrixIgnoresForMint(webId, ignoredWebIds, config);
+      const source = config.ignoredWebIdsFor;
+      const result = await reconcileMatrixIgnoresForMint(webId, () => source(webId), config);
       if (result.status === 'no-account') throw new Error('Matrix account missing after provisioning');
     } catch (cause) {
       // Never hand out a session whose ignores are not in place, and remove

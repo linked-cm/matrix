@@ -34,16 +34,19 @@ type Interceptor = (req: { method: string; path: string; user: string | null; bo
  * concurrent calls really interleave. `intercept` runs before each request is
  * served: it can answer instead, or change state first (another client's write).
  */
-function fakeHomeserver(registered: string[]) {
+type Fault = '500' | 'throw' | 'applied-500' | 'applied-throw';
+
+function fakeHomeserver(registered: string[], options: { delay?: boolean } = {}) {
   const accounts = new Set(registered);
   const accountData = new Map<string, Map<string, unknown>>();
   const writes: { mxid: string; type: string; content: any }[] = [];
   const requests: { method: string; path: string }[] = [];
   const interceptors: Interceptor[] = [];
+  let fault: { at: number; kind: Fault } | undefined;
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
 
   const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
-    await new Promise((resolve) => setTimeout(resolve, Math.random() * 4));
+    if (options.delay !== false) await new Promise((resolve) => setTimeout(resolve, Math.random() * 4));
     const url = new URL(String(input));
     const method = init?.method ?? 'GET';
     const path = decodeURIComponent(url.pathname.replace('/_matrix/client/v3', ''));
@@ -53,6 +56,16 @@ function fakeHomeserver(registered: string[]) {
       const answer = intercept({ method, path, user: url.searchParams.get('user_id'), body });
       if (answer) return answer;
     }
+    const now = fault && fault.at === requests.length ? fault.kind : undefined;
+    if (now === '500') return json(500, { errcode: 'M_UNKNOWN' });
+    if (now === 'throw') throw new TypeError('fetch failed');
+    const response = serve(url, method, path, body, init);
+    if (now === 'applied-500') return json(500, { errcode: 'M_UNKNOWN' });
+    if (now === 'applied-throw') throw new TypeError('fetch failed');
+    return response;
+  });
+
+  function serve(url: URL, method: string, path: string, body: any, init?: RequestInit): Response {
     if ((init?.headers as Record<string, string>)?.Authorization !== `Bearer ${AS_TOKEN}`) {
       return json(401, { errcode: 'M_UNKNOWN_TOKEN' });
     }
@@ -79,13 +92,17 @@ function fakeHomeserver(registered: string[]) {
       return json(200, { access_token: `token-${body.username}`, device_id: 'DEV' });
     }
     return json(200, {});
-  });
+  }
 
   const hs = {
     fetchMock,
     writes,
     requests,
     accounts,
+    /** The `nth` request from now (1-based) fails as `kind`. */
+    fault(nth: number, kind: Fault) {
+      fault = { at: requests.length + nth, kind };
+    },
     intercept(fn: Interceptor) {
       interceptors.push(fn);
     },
@@ -240,8 +257,7 @@ describe('unparseable content fails closed', () => {
     ['a non-JSON 200 list', (hs) => hs.intercept(({ method, path }) =>
       method === 'GET' && path === `/user/${A}/account_data/${LIST}` ? new Response('<html>', { status: 200 }) : undefined)],
     ['an array ignored_users', (hs) => hs.set(A, LIST, { ignored_users: [C] })],
-    ['a string record', (hs) => hs.set(A, RECORD, { users: C })],
-    ['a record with a non-string entry', (hs) => hs.set(A, RECORD, { users: [C, 7] })],
+    ['a non-object record', (hs) => hs.set(A, RECORD, ['x'])],
   ];
   for (const [name, arrange] of cases) {
     it(`${name}: refused, nothing written`, async () => {
@@ -264,56 +280,62 @@ describe('unparseable content fails closed', () => {
   });
 });
 
-describe("a failure midway never costs the person's own ignore", () => {
-  it('list write fails on on; the person then ignores the same person; reconcile to [] keeps it', async () => {
+describe('ownership: a claim stays until its removal is confirmed', () => {
+  it('list write fails on on; a retry completes it and off then removes it', async () => {
     const hs = fakeHomeserver([A]);
     vi.stubGlobal('fetch', hs.fetchMock);
     hs.failNth(isList(A));
     await expect(setMatrixIgnore(ALICE, BOB, true, config)).rejects.toMatchObject({ kind: 'refused', status: 500 });
-    expect(hs.ignored(A)).toEqual([]);
-
-    hs.clientIgnores(A, B);
-    await reconcileMatrixIgnores(ALICE, [], config);
+    expect(hs.owned(A)).toEqual([B]);
+    expect(await setMatrixIgnore(ALICE, BOB, true, config)).toEqual({ mxid: A, status: 'updated' });
     expect(hs.ignored(A)).toEqual([B]);
     await setMatrixIgnore(ALICE, BOB, false, config);
-    expect(hs.ignored(A)).toEqual([B]);
+    expect(hs.ignored(A)).toEqual([]);
   });
 
-  it('control: list write fails on on; a retry completes it and off then removes it', async () => {
+  it('the list write fails on off; the retry and reconcile([]) lift the block and say so', async () => {
+    for (const lift of [() => setMatrixIgnore(ALICE, BOB, false, config), () => reconcileMatrixIgnores(ALICE, [], config)]) {
+      const hs = fakeHomeserver([A]);
+      vi.stubGlobal('fetch', hs.fetchMock);
+      await setMatrixIgnore(ALICE, BOB, true, config);
+      hs.failNth(isList(A));
+      await expect(setMatrixIgnore(ALICE, BOB, false, config)).rejects.toThrow();
+      expect(hs.ignored(A)).toEqual([B]);
+      expect(await lift()).toEqual({ mxid: A, status: 'updated' });
+      expect(hs.ignored(A)).toEqual([]);
+      expect(hs.get(A, RECORD)).toEqual({ users: [], own: [] });
+    }
+  });
+
+  it('the record write after an off fails; the retry confirms the removal', async () => {
+    const hs = fakeHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    await setMatrixIgnore(ALICE, BOB, true, config);
+    hs.failNth(isRecordPut(A), 1);
+    await expect(setMatrixIgnore(ALICE, BOB, false, config)).rejects.toMatchObject({ kind: 'refused' });
+    expect(hs.ignored(A)).toEqual([]);
+    expect(await setMatrixIgnore(ALICE, BOB, false, config)).toEqual({ mxid: A, status: 'updated' });
+    expect(hs.get(A, RECORD)).toEqual({ users: [], own: [] });
+  });
+
+  it('documented trade-off: the person ignoring the same counterpart while the package holds it loses it at unblock', async () => {
     const hs = fakeHomeserver([A]);
     vi.stubGlobal('fetch', hs.fetchMock);
     hs.failNth(isList(A));
     await expect(setMatrixIgnore(ALICE, BOB, true, config)).rejects.toThrow();
-    await setMatrixIgnore(ALICE, BOB, true, config);
-    expect(hs.ignored(A)).toEqual([B]);
-    await setMatrixIgnore(ALICE, BOB, false, config);
+    hs.clientIgnores(A, B);
+    await reconcileMatrixIgnores(ALICE, [], config);
     expect(hs.ignored(A)).toEqual([]);
   });
 
-  it('record write fails after an off; the person then ignores the same person; a retried off keeps it', async () => {
+  it("control: an entry in the list before the package wanted it is the person's, through on and off", async () => {
     const hs = fakeHomeserver([A]);
     vi.stubGlobal('fetch', hs.fetchMock);
-    await setMatrixIgnore(ALICE, BOB, true, config);
-    hs.failNth(isRecordPut(A), 2); // the write after the list's
-    await expect(setMatrixIgnore(ALICE, BOB, false, config)).rejects.toMatchObject({ kind: 'refused' });
-    expect(hs.ignored(A)).toEqual([]);
-
     hs.clientIgnores(A, B);
-    await setMatrixIgnore(ALICE, BOB, false, config);
-    expect(hs.ignored(A)).toEqual([B]);
+    expect((await setMatrixIgnore(ALICE, BOB, true, config)).status).toBe('unchanged');
     await reconcileMatrixIgnores(ALICE, [], config);
     expect(hs.ignored(A)).toEqual([B]);
-  });
-
-  it('control: record write fails after an off; a retried off leaves the list empty and the record clean', async () => {
-    const hs = fakeHomeserver([A]);
-    vi.stubGlobal('fetch', hs.fetchMock);
-    await setMatrixIgnore(ALICE, BOB, true, config);
-    hs.failNth(isRecordPut(A), 2);
-    await expect(setMatrixIgnore(ALICE, BOB, false, config)).rejects.toThrow();
-    await setMatrixIgnore(ALICE, BOB, false, config);
-    expect(hs.ignored(A)).toEqual([]);
-    expect(hs.get(A, RECORD)).toEqual({ users: [], pending: [], removing: [] });
+    expect(hs.owned(A)).toEqual([]);
   });
 
   it("an owned entry the person removed and re-added is theirs, not the package's", async () => {
@@ -321,10 +343,94 @@ describe("a failure midway never costs the person's own ignore", () => {
     vi.stubGlobal('fetch', hs.fetchMock);
     await setMatrixIgnore(ALICE, BOB, true, config);
     hs.set(A, LIST, { ignored_users: {} }); // the person un-ignores...
-    await reconcileMatrixIgnores(ALICE, [CAROL], config); // ...the package sees it gone
+    await reconcileMatrixIgnores(ALICE, [CAROL], config); // ...the package confirms it gone
     hs.clientIgnores(A, B); // ...and ignores again, themselves
     await setMatrixIgnore(ALICE, BOB, false, config);
     expect(hs.ignored(A)).toEqual([B, C].sort());
+  });
+});
+
+describe('every failure is repaired by the next call', () => {
+  const OWN = '@own:chat.example.org';
+  const faults: Fault[] = ['500', 'throw', 'applied-500', 'applied-throw'];
+  const scenarios: { name: string; setup: () => Promise<unknown>; op: () => Promise<unknown>; target: () => string[]; targetWebIds: string[] }[] = [
+    { name: 'add', setup: async () => {}, op: () => setMatrixIgnore(ALICE, BOB, true, config), target: () => [B], targetWebIds: [BOB] },
+    { name: 'remove', setup: () => setMatrixIgnore(ALICE, BOB, true, config), op: () => setMatrixIgnore(ALICE, BOB, false, config), target: () => [], targetWebIds: [] },
+    { name: 'reconcile-add', setup: async () => {}, op: () => reconcileMatrixIgnores(ALICE, [BOB, CAROL], config), target: () => [B, C], targetWebIds: [BOB, CAROL] },
+    { name: 'reconcile-remove', setup: () => reconcileMatrixIgnores(ALICE, [BOB, CAROL], config), op: () => reconcileMatrixIgnores(ALICE, [CAROL], config), target: () => [C], targetWebIds: [CAROL] },
+  ];
+
+  async function arrange() {
+    const hs = fakeHomeserver([A], { delay: false });
+    vi.stubGlobal('fetch', hs.fetchMock);
+    hs.set(A, LIST, { ignored_users: { [OWN]: { note: 'mine' } } });
+    return hs;
+  }
+
+  for (const scenario of scenarios) {
+    it(`${scenario.name}: every step x every failure ends at own + target, with nothing stuck`, async () => {
+      const clean = await arrange();
+      await scenario.setup();
+      const start = clean.requests.length;
+      await scenario.op();
+      const steps = clean.requests.length - start;
+      expect(steps).toBeGreaterThan(2);
+
+      for (let step = 1; step <= steps; step++) {
+        for (const kind of faults) {
+          const label = `${scenario.name} step ${step} (${clean.requests[start + step - 1]!.method} ${clean.requests[start + step - 1]!.path}) ${kind}`;
+          const hs = await arrange();
+          await scenario.setup();
+          hs.fault(step, kind);
+          await scenario.op().catch(() => undefined);
+          await scenario.op(); // the retry never throws
+          const expected = [OWN, ...scenario.target()].sort();
+          expect(hs.ignored(A), label).toEqual(expected);
+          expect(hs.get(A)?.ignored_users?.[OWN], label).toEqual({ note: 'mine' });
+          expect(hs.get(A, RECORD), label).toEqual({ users: scenario.target().sort(), own: [OWN] });
+          expect(await reconcileMatrixIgnores(ALICE, scenario.targetWebIds, config), label).toEqual({ mxid: A, status: 'unchanged' });
+          expect(hs.ignored(A), label).toEqual(expected);
+        }
+      }
+    });
+  }
+});
+
+describe('an unreadable record is rebuilt, not refused', () => {
+  const OWN = '@own:chat.example.org';
+  it('users unreadable, own readable: entries not known as own are the package\'s', async () => {
+    const hs = fakeHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    hs.set(A, LIST, { ignored_users: { [OWN]: {}, [B]: {} } });
+    hs.set(A, RECORD, { users: B, own: [OWN] });
+    expect((await reconcileMatrixIgnores(ALICE, [], config)).status).toBe('updated');
+    expect(hs.ignored(A)).toEqual([OWN]);
+    expect(hs.get(A, RECORD)).toEqual({ users: [], own: [OWN] });
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it('nothing readable: the targeted entries become the package\'s, everything else is kept', async () => {
+    const hs = fakeHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    hs.set(A, LIST, { ignored_users: { [OWN]: {}, [B]: {}, [C]: {} } });
+    hs.set(A, RECORD, { users: [7] });
+    await reconcileMatrixIgnores(ALICE, [BOB], config);
+    expect(hs.ignored(A)).toEqual([OWN, B, C].sort());
+    expect(hs.owned(A)).toEqual([B]);
+    await reconcileMatrixIgnores(ALICE, [], config);
+    expect(hs.ignored(A)).toEqual([OWN, C].sort());
+  });
+
+  it('a session still starts', async () => {
+    const hs = fakeHomeserver([]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    hs.set(B, RECORD, { users: 'broken' });
+    const identity = await ensureMatrixSession(BOB, { ...config, ignoredWebIdsFor: () => [ALICE] });
+    expect(identity.mxid).toBe(B);
+    expect(hs.ignored(B)).toEqual([A]);
   });
 });
 
@@ -356,6 +462,23 @@ describe("another client's write during a change", () => {
     await setMatrixIgnore(ALICE, BOB, true, config);
     expect(hs.ignored(A)).toEqual([B, D].sort());
     expect(hs.owned(A)).toEqual([B]);
+  });
+
+  it('a stale client write that brings back a removed entry is merged, and the removal still lands', async () => {
+    const hs = fakeHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    await setMatrixIgnore(ALICE, BOB, true, config);
+    let puts = 0;
+    hs.intercept(({ method, path }) => {
+      if (method === 'GET' && path === `/user/${A}/account_data/${LIST}` && puts === 1) {
+        puts += 1;
+        hs.set(A, LIST, { ignored_users: { [B]: {}, [D]: {} } }); // a client that never saw the removal
+      }
+      if (isList(A)(method, path)) puts += 1;
+    });
+    expect(await setMatrixIgnore(ALICE, BOB, false, config)).toEqual({ mxid: A, status: 'updated' });
+    expect(hs.ignored(A)).toEqual([D]);
+    expect(hs.get(A, RECORD)).toEqual({ users: [], own: [D] });
   });
 
   it('control: without a concurrent write the list is written once', async () => {
@@ -444,6 +567,23 @@ describe('ensureMatrixSession with ignoredWebIdsFor', () => {
     expect(ignoredWebIdsFor).toHaveBeenCalledWith(BOB);
     expect(hs.ignored(B)).toEqual([A]);
     expect(hs.requests.some((r) => r.path.startsWith('/profile/') && r.method === 'GET')).toBe(false);
+  });
+
+  it('the hook is read inside the person\'s queue, so an unblock landing meanwhile is not undone', async () => {
+    const hs = fakeHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    await reconcileMatrixIgnores(ALICE, [BOB], config);
+    let truth = [BOB];
+    let lift: Promise<unknown> | undefined;
+    const ignoredWebIdsFor = () => {
+      const snapshot = [...truth];
+      truth = [];
+      lift = reconcileMatrixIgnores(ALICE, truth, config); // the unblock, right after the read
+      return new Promise<string[]>((resolve) => setTimeout(() => resolve(snapshot), 20));
+    };
+    await ensureMatrixSession(ALICE, { ...config, ignoredWebIdsFor });
+    await lift;
+    expect(hs.ignored(A)).toEqual([]);
   });
 
   it('refuses the session and removes the new device when the ignores cannot be applied', async () => {

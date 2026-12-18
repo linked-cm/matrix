@@ -326,7 +326,7 @@ const config: MatrixBridgeConfig = {
 await reconcileMatrixIgnores(webId, (await selectSafetySets(webId)).blocked, config);
 ```
 
-- A person's own ignores are kept: only entries the package recorded as its own are removed, and when ownership is unclear the ignore stays.
+- A person's own ignores are kept: an entry already in the list when the package first wants it is theirs. An entry the package adds stays the package's until its removal is confirmed, so any failed call is repaired by the next one and an unblock always lands.
 - `no-account` when the person has no Matrix account yet; with `ignoredWebIdsFor`, every `ensureMatrixSession` applies the list before returning the session, or refuses it.
 - Relay-locked rooms need `hideIgnoredActors: true` on the client, which hides relayed events by their stamped author; it is client-side.
 
@@ -336,7 +336,9 @@ Limits:
 
 - Not a secrecy control: the list and the package's record are the person's own account data, which their client can read and edit (at worst they lose their own ignores, never someone else's).
 - Server-computed unread counts still include relayed events from an ignored person.
-- Changes are serialized per person within one process; a client write landing in the one round trip between the package's last read and its write can still be lost.
+- If the person ignores the same counterpart themselves while the package holds that entry, the package removes it when the block lifts.
+- Run these calls from one process, or serialize them per person yourself: the package serializes within a process only. A client write landing in the one round trip between the package's last read and its write can still be lost.
+- An unreadable record (the person's client can edit it) is rebuilt with a warning; until the next reconcile from the host's truth, package entries it cannot tell apart from the person's stay.
 
 ## Non-bypassable controls
 
