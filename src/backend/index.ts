@@ -13,6 +13,15 @@ export {
 } from './identity.js';
 
 export {
+  DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA,
+  MatrixIgnoreError,
+  reconcileMatrixIgnores,
+  setMatrixMutualIgnore,
+  type MatrixIgnoreErrorKind,
+  type MatrixIgnoreResult,
+} from './ignores.js';
+
+export {
   assertMatrixIdDerivation,
   MATRIX_ID_KEY_ENV,
   matrixLocalpartFor,

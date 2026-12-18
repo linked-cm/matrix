@@ -34,6 +34,21 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
    * on MatrixIdentityShape.
    */
   recordIdentity?: (webId: string, mxid: string) => Promise<unknown>;
+  /**
+   * Account-data type in which `setMatrixMutualIgnore` and
+   * `reconcileMatrixIgnores` record the `m.ignored_user_list` entries they
+   * wrote. Defaults to `cm.linked.managed_ignores`.
+   */
+  managedIgnoresAccountDataType?: string;
+  /**
+   * Everyone this person is in a mutual ignore with, in either direction.
+   * When set, every `ensureMatrixSession` reconciles the person's ignore list
+   * with it (`reconcileMatrixIgnores`) before returning the session, so an
+   * ignore set while the person had no account applies once they have one.
+   * If that fails, the session is refused and the device just minted is
+   * removed. Unset: sessions are minted exactly as before.
+   */
+  ignoredWebIdsFor?: (webId: string) => Iterable<string> | Promise<Iterable<string>>;
 }
 
 const DEFAULT_REGISTRATION_PATH = 'infra/matrix/appservice.yaml';
@@ -220,6 +235,24 @@ async function mintSession(
       await config.recordIdentity(webId, mxid);
     } catch (cause) {
       console.warn('[matrix:identity] mirror failed:', cause);
+    }
+  }
+
+  if (config.ignoredWebIdsFor) {
+    try {
+      const { reconcileMatrixIgnores } = await import('./ignores.js');
+      await reconcileMatrixIgnores(webId, await config.ignoredWebIdsFor(webId), config);
+    } catch (cause) {
+      // Never hand out a session whose ignores are not in place. Remove the
+      // device just minted (best effort) so no unused token stays valid.
+      await hs(
+        `/devices/${encodeURIComponent(deviceId)}`,
+        {},
+        asToken,
+        `?user_id=${encodeURIComponent(mxid)}`,
+        'DELETE',
+      ).catch(() => {});
+      throw new Error('Matrix session refused: the ignore list could not be applied.', { cause });
     }
   }
 
