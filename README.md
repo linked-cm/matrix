@@ -335,10 +335,126 @@ The homeserver (Continuwuity 26.7.1) then leaves the ignored person's events out
 Limits:
 
 - Not a secrecy control: the list and the package's record are the person's own account data, which their client can read and edit (at worst they lose their own ignores, never someone else's).
-- Server-computed unread counts still include relayed events from an ignored person.
+- Server-computed unread counts still include relayed events from an ignored person, unless they were sent as relay identities ([Relay identities](#relay-identities)).
 - An ignore the person sets of a counterpart while a package change for that counterpart is unconfirmed may be removed when the block lifts.
 - Run these calls from one process, or serialize them per person yourself: the package serializes within a process only. A client write landing in the one round trip between the package's last read and its write can still be lost.
 - The record is the person's own account data. Editing it can leave the package unable to lift an entry, in that person's own list only (they can remove it themselves); an unreadable record is rebuilt with a warning.
+
+## Relay identities
+
+In a relay-locked room every visible event is sent by the relay bot, so a
+person's `m.ignored_user_list` cannot name the people they blocked, and their
+events still reach the person and count as unread. Relay identities fix that on
+the homeserver. Every part is opt-in; without it nothing changes.
+
+Each person gets a second Matrix account, their relay identity,
+`@p_r_<26 base32>:<server>`. Its digest is the same derivation as the main id
+(`public` or `keyed`, same key) over `relay:` + the canonical WebID, so the two
+can never coincide and the relay identity sits inside the appservice's
+exclusive `@p_.*` namespace. It is registered with `inhibit_login` (no device,
+no token) and is only ever used by the server, through appservice masquerade.
+
+```ts
+// server-only
+import {
+  isRelayIdentityMxid, // also exported from '@linked.cm/matrix'
+  MatrixRelayIdentityError,
+  relayMxidFor,
+  sendAsRelayIdentity,
+  type MatrixBridgeConfig,
+} from '@linked.cm/matrix/backend';
+
+const config: MatrixBridgeConfig = { ...bridgeConfig, relayIdentities: true };
+
+// In createMatrixEnforcedSendHandler's dispatch (the event already carries the stamp):
+dispatch: async (event) => {
+  const { eventId, via } = await sendAsRelayIdentity(
+    {
+      webId: event.callerId,
+      roomId: event.roomId,
+      eventType: event.eventType,
+      content: event.content,
+      txnId: event.transactionId ?? crypto.randomUUID(),
+      displayName: event.actor.name,
+    },
+    config,
+    { sendLevel: 50 }, // optional; defaults to the room's events_default
+  );
+  return { eventId };
+},
+```
+
+- `relayMxidFor(webId, config): Promise<string>`: the person's relay identity.
+- `isRelayIdentityMxid(mxid, serverName): boolean`: the exact shape on that server.
+- `sendAsRelayIdentity(input, config, options?)` returns
+  `{ eventId, sender, via: 'relay-identity' | 'bot-room-full' | 'bot-original' }`.
+  On a person's first post in a room it registers the relay identity, sets its
+  display name (cosmetic; a failure is logged), adds it to the room's power
+  levels at the send level by read-modify-write of the current levels (never
+  rebuilt: room v12 refuses levels that list the creator; one write per room at
+  a time in this process), has the bot invite it and joins it, then sends as it.
+  Later posts make one call.
+- Edits (`m.replace`) and redactions (`eventType: 'm.room.redaction'`,
+  `content.redacts`) go as the original's sender: this person's relay identity,
+  or the bot for older bot-sent history (`bot-original`). Any other original,
+  or a missing one, is `not-own-event`. Who may edit or redact what stays the
+  host's check (`resolveEventActor`).
+- Every event but a redaction must carry the author stamp
+  (`options.actorContentField`, default `cm.linked.actor`); a stamp that is a
+  main MXID on this server must be this person's.
+- Idempotent per `txnId` within the process: a retry reuses the path chosen
+  first and the same transaction id, so a lost answer never sends twice or as a
+  different sender.
+- `MatrixRelayIdentityError` (`kind`, `step`, `status`, `errcode`): `invalid`,
+  `not-configured`, `unreachable`, `refused`, `forbidden` (banned, muted by an
+  explicit lower level, a locked room, or a send level at or above
+  `state_default`), `room-full` (an edit or retry that must stay with the relay
+  identity), `not-own-event`. Nothing is sent unless every step before the send
+  succeeded; a forbidden relay identity is never replaced by the bot.
+
+With `relayIdentities: true` on the bridge config, `setMatrixIgnore`,
+`reconcileMatrixIgnores` and the mint path (`ignoredWebIdsFor`) name each
+counterpart's main id and relay identity, with every guarantee of
+[Ignores](#ignores). Unblocking always lifts both, so turning the option off
+and reconciling leaves no relay identity behind. Continuwuity 26.7.1 then
+leaves the relay identity's events out of sync, initial sync and `/messages`
+(retroactively) and out of `notification_count`.
+
+Authorship: an event a relay identity sent is its stamped author's, as a bot
+event is. Pass the server so the stamp is trusted:
+
+```ts
+matrixEventActorOf(event, { relayUserIds: [bot], relayIdentityServer: 'chat.example.org' });
+createMatrixMessaging(session, chat, { relayIdentityServer: 'chat.example.org' });
+useMatrixTransport({ ...opts, relayIdentityServer: 'chat.example.org' });
+```
+
+A stamp from any other sender, or from a relay-identity look-alike on another
+server, is not trusted.
+
+The session and revoke paths (`ensureMatrixSession`, `createMatrixSessionHandler`,
+`revokeMatrixDevice`, `revokeMatrixSessions`) and the ignore paths never act on
+a relay identity, and the session route refuses one returned by an injected
+bridge.
+
+Limits:
+
+- Membership is state, which the homeserver does not filter: a person still
+  holds the relay identity's join and display name in shared rooms.
+- About 600 posters per room. A power-levels event must stay under 65,535 bytes
+  including the previous content; past `relayIdentityUsersLimitBytes` (default
+  30000 bytes of `users`) a new post goes from the bot, stamped
+  (`bot-room-full`, with a warning), and is hidden on the client only
+  (`hideIgnoredActors`).
+- Older bot-sent history stays hidden on the client only.
+- Idempotency, ordering and caches are per process. After a restart a retry of
+  a post whose answer was lost may go by another path; run the relay from one
+  process. Redactions are not deduplicated by Continuwuity, so a retried
+  redaction may land twice (same effect).
+- Continuwuity lets the appservice act as an unregistered namespaced user; the
+  package always registers first and checks the id shape.
+- In `keyed` mode only the server knows relay identities, so a person's own
+  client-side `ignoreAuthor` names the main id only.
 
 ## Non-bypassable controls
 
