@@ -1,5 +1,11 @@
 # @linked.cm/matrix
 
+## 3.2.0
+
+### Minor Changes
+
+- [#23](https://github.com/linked-cm/matrix/pull/23) [`8fbeda1`](https://github.com/linked-cm/matrix/commit/8fbeda1aaa8aa628b192f68cdd29780de1b2c525) Thanks [@carlenmy](https://github.com/carlenmy)! - Add `setMatrixIgnore` and `reconcileMatrixIgnores` (backend), the bridge option `ignoredWebIdsFor` and the client option `hideIgnoredActors`. They manage `m.ignored_user_list` and keep a person's own ignores. Existing calls behave as before.
+
 ## 3.1.0
 
 ### Minor Changes
