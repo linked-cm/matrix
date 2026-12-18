@@ -305,6 +305,41 @@ Continuwuity answers success when a puppet has no sessions. Other homeservers
 may refuse an appservice user that was never registered (`refused`, with
 `errcode`).
 
+## Ignores
+
+`setMatrixIgnore(fromWebId, toWebId, on, config)` makes `from` stop (or resume)
+seeing `to`'s events, acting as `from` through the appservice on `from`'s
+`m.ignored_user_list`; it leaves nothing in `to`'s account data.
+`reconcileMatrixIgnores(webId, ignoredWebIds, config)` makes the package's entries
+in one person's list exactly the given WebIDs. The host decides whose lists name whom.
+
+```ts
+// server-only
+import { reconcileMatrixIgnores, type MatrixBridgeConfig } from '@linked.cm/matrix/backend';
+import { selectSafetySets } from '@linked.cm/safety';
+
+const config: MatrixBridgeConfig = {
+  ...bridgeConfig,
+  ignoredWebIdsFor: async (webId) => (await selectSafetySets(webId)).blocked,
+};
+// On block and unblock, for each person whose list should change:
+await reconcileMatrixIgnores(webId, (await selectSafetySets(webId)).blocked, config);
+```
+
+- A person's own ignores are kept: an entry already in the list when the package first wants it is theirs. The record keeps the host's target apart from the entries the package added, and an added entry stays the package's until it is seen gone, so any failed call is repaired by the next one and an unblock always lands.
+- `no-account` when the person has no Matrix account yet; with `ignoredWebIdsFor`, every `ensureMatrixSession` applies the list before returning the session, or refuses it.
+- Relay-locked rooms need `hideIgnoredActors: true` on the client, which hides relayed events by their stamped author; it is client-side.
+
+The homeserver (Continuwuity 26.7.1) then leaves the ignored person's events out of sync, history, `/context` and `/event`, drops their typing and invites, and still sends state events.
+
+Limits:
+
+- Not a secrecy control: the list and the package's record are the person's own account data, which their client can read and edit (at worst they lose their own ignores, never someone else's).
+- Server-computed unread counts still include relayed events from an ignored person.
+- An ignore the person sets of a counterpart while a package change for that counterpart is unconfirmed may be removed when the block lifts.
+- Run these calls from one process, or serialize them per person yourself: the package serializes within a process only. A client write landing in the one round trip between the package's last read and its write can still be lost.
+- The record is the person's own account data. Editing it can leave the package unable to lift an entry, in that person's own list only (they can remove it themselves); an unreadable record is rebuilt with a warning.
+
 ## Non-bypassable controls
 
 A client-side `beforeSend` callback is useful UX, but it is not enforcement: a

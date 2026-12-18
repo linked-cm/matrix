@@ -51,8 +51,11 @@ function base32(bytes: Uint8Array, chars: number): string {
   return out;
 }
 
-/** Canonicalize before hashing so trailing-slash drift can't fork identities. */
-function canonicalWebId(webId: string): string {
+/**
+ * Canonicalize before hashing so trailing-slash drift can't fork identities.
+ * @internal Exported for the backend; not part of the package entry.
+ */
+export function canonicalWebId(webId: string): string {
   const trimmed = webId.trim();
   if (!/^https?:\/\//.test(trimmed)) {
     throw new Error('webId must be an absolute IRI');

@@ -21,5 +21,5 @@ See `serve-community` `docs/reports/2026-10-staging-signin-readiness.md` (rows A
 
 - Server-only code lives under `src/backend/` and is exported only from `@linked.cm/matrix/backend`. Never import it from client code.
 - Host policy (age bands, safeguarding, room taxonomy) stays in the host; this package provides the bridge, the projection, and the client.
-- Depends on `@linked.cm/messaging`. During development it resolves as `file:../messaging`, so clone both repos side by side and run `npm run build` in `messaging` before typechecking here. Replace it with `^0.2.0` after `@linked.cm/messaging` 0.2.0 is published; a `file:` dependency cannot be published and fails CI, which is why this repo has no PR workflow yet.
+- Depends on `@linked.cm/messaging` (`^0.4.0`), installed from npm by `npm ci`; no side-by-side clone or local build is needed. Never switch it to a `file:` dependency: one cannot be published and fails CI.
 - Releases go through changesets (`npx changeset`). Add `.github/workflows/publish.yml` (copied from `linked-cm/calendar`) only when a release is intended: with no pending changesets, that workflow publishes the current version as soon as it lands on `main`.
