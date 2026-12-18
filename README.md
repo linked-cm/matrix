@@ -307,85 +307,36 @@ may refuse an appservice user that was never registered (`refused`, with
 
 ## Ignores
 
-`setMatrixIgnore(fromWebId, toWebId, on, config)` makes `from` stop seeing
-`to`'s events in every room they share. It derives MXIDs with the bridge's
-configured derivation and, acting as `from` through the appservice, adds `to`
-to `from`'s `m.ignored_user_list` (`on: true`) or removes that entry
-(`on: false`). Only `from`'s account data is touched.
-`setMatrixMutualIgnore(a, b, on, config)` does it in both directions.
+`setMatrixIgnore(fromWebId, toWebId, on, config)` makes `from` stop (or resume)
+seeing `to`'s events, acting as `from` through the appservice on `from`'s
+`m.ignored_user_list`; it leaves nothing in `to`'s account data.
+`reconcileMatrixIgnores(webId, ignoredWebIds, config)` makes the package's entries
+in one person's list exactly the given WebIDs. The host decides whose lists name whom.
 
 ```ts
-// server-only — same config as ensureMatrixSession, plus ignoredWebIdsFor
-import {
-  setMatrixIgnore,
-  type MatrixBridgeConfig,
-} from '@linked.cm/matrix/backend';
+// server-only
+import { reconcileMatrixIgnores, type MatrixBridgeConfig } from '@linked.cm/matrix/backend';
+import { selectSafetySets } from '@linked.cm/safety';
 
 const config: MatrixBridgeConfig = {
   ...bridgeConfig,
-  // The people this person ignores, by the host's policy.
-  ignoredWebIdsFor: (webId) => peopleIgnoredBy(webId),
+  ignoredWebIdsFor: async (webId) => (await selectSafetySets(webId)).blocked,
 };
-
-await setMatrixIgnore(blockerWebId, blockedWebId, true, config); // block
-await setMatrixIgnore(blockerWebId, blockedWebId, false, config); // unblock
+// On block and unblock, for each person whose list should change:
+await reconcileMatrixIgnores(webId, (await selectSafetySets(webId)).blocked, config);
 ```
 
-### Choosing directions
+- A person's own ignores are kept: only entries the package recorded as its own are removed, and when ownership is unclear the ignore stays.
+- `no-account` when the person has no Matrix account yet; with `ignoredWebIdsFor`, every `ensureMatrixSession` applies the list before returning the session, or refuses it.
+- Relay-locked rooms need `hideIgnoredActors: true` on the client, which hides relayed events by their stamped author; it is client-side.
 
-The host decides whose lists name whom; `reconcileMatrixIgnores` and
-`ignoredWebIdsFor` are per person and apply whatever it decides.
-
-- **One direction** (the blocker ignores the blocked person): the blocked
-  person's account data holds nothing about it.
-- **Mutual** hides both ways, but the blocked person's own list then names the
-  blocker, and their own client can read it.
-- The relay-room client filter (`hideIgnoredActors`) reads the viewer's own
-  list, so it hides only what that list names, with the same property.
-
-Guarantees:
-
-- **A person's own ignores stay.** The entries the package writes are recorded
-  in a separate account-data event (`managedIgnoresAccountDataType`, default
-  `cm.linked.managed_ignores`), because clients rewrite `m.ignored_user_list`
-  whole. Removal touches only recorded entries. An ignore the person already
-  had is never taken over, and other content in their list is kept.
-- **Idempotent.** Repeating a call changes nothing and writes nothing.
-- **Serialized per person** within one process, so concurrent changes for one
-  person never lose an entry. A failure halfway never leaves a package entry
-  that looks like the person's own; a retry completes it.
-- **No account yet:** that person is skipped (`status: 'no-account'`). With
-  `ignoredWebIdsFor` on the bridge config, every `ensureMatrixSession`
-  reconciles the person's list before returning the session; if that fails, the
-  session is refused and the new device removed. Without it, call
-  `reconcileMatrixIgnores(webId, ignoredWebIds, config)` after provisioning.
-- Failures throw `MatrixIgnoreError` (`not-configured`, `unreachable`,
-  `refused`). `setMatrixMutualIgnore` attempts both sides before throwing.
-
-What the homeserver does (checked against Continuwuity 26.7.1, the `infra/`
-homeserver): an ignored person's events are left out of live sync, initial
-sync, `/messages` history (including events sent before the ignore),
-`/context` and `/event`; their typing notices are dropped and their invites
-are not delivered. State events (membership, topic) still arrive, as the
-Matrix spec requires. Lifting the ignore restores everything, history included.
+The homeserver (Continuwuity 26.7.1) then leaves the ignored person's events out of sync, history, `/context` and `/event`, drops their typing and invites, and still sends state events.
 
 Limits:
 
-- **Relay-locked rooms.** The homeserver filters by transport sender, and there
-  the relay sends every visible event. Set `hideIgnoredActors: true` on
-  `createMatrixMessaging` or `useMatrixTransport` so the transport also hides
-  events whose relay-stamped author is ignored. That filter runs in the client:
-  a modified client still receives those events.
-- **Not a secrecy control.** The list is the ignoring person's own account
-  data. Their own client can read it, and can remove an entry until the next
-  reconcile.
-- **Unread counts** the server computes still count relayed events from an
-  ignored person.
-- Messages already delivered stay in a client's memory until it re-filters
-  (`hideIgnoredActors` does this when the list changes) or re-syncs.
-- A client writing `m.ignored_user_list` at the same moment as the server can
-  overwrite the change (Matrix has no compare-and-set on account data). The
-  next reconcile repairs it.
+- Not a secrecy control: the list and the package's record are the person's own account data, which their client can read and edit (at worst they lose their own ignores, never someone else's).
+- Server-computed unread counts still include relayed events from an ignored person.
+- Changes are serialized per person within one process; a client write landing in the one round trip between the package's last read and its write can still be lost.
 
 ## Non-bypassable controls
 

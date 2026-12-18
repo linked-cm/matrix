@@ -17,7 +17,6 @@ export {
   MatrixIgnoreError,
   reconcileMatrixIgnores,
   setMatrixIgnore,
-  setMatrixMutualIgnore,
   type MatrixIgnoreErrorKind,
   type MatrixIgnoreResult,
 } from './ignores.js';

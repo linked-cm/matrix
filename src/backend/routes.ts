@@ -80,6 +80,8 @@ export interface MatrixSessionHandlerOptions {
   recordIdentity?: MatrixBridgeConfig['recordIdentity'];
   idDerivation?: MatrixBridgeConfig['idDerivation'];
   idKey?: MatrixBridgeConfig['idKey'];
+  managedIgnoresAccountDataType?: MatrixBridgeConfig['managedIgnoresAccountDataType'];
+  ignoredWebIdsFor?: MatrixBridgeConfig['ignoredWebIdsFor'];
   /**
    * Mandatory relay enforcement. The session is refused unless `assertActive`
    * confirms that the relay route and room-locking infrastructure are healthy.
@@ -127,6 +129,10 @@ function bridgeConfigOf(
   if (options.idDerivation !== undefined)
     config.idDerivation = options.idDerivation;
   if (options.idKey !== undefined) config.idKey = options.idKey;
+  if (options.managedIgnoresAccountDataType !== undefined)
+    config.managedIgnoresAccountDataType = options.managedIgnoresAccountDataType;
+  if (options.ignoredWebIdsFor !== undefined)
+    config.ignoredWebIdsFor = options.ignoredWebIdsFor;
   return config;
 }
 

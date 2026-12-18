@@ -2,22 +2,17 @@
  * Ignores — SERVER-ONLY. Adds people to a person's `m.ignored_user_list`
  * (Matrix's standard per-user ignore), acting as that person's puppet through
  * the appservice, so the homeserver stops sending them those people's events.
- * Which lists name whom is host policy.
- *
- * The person's own ignores are kept. Entries this package writes are recorded
- * in a second account-data event (`managedIgnoresAccountDataType`), so lifting
- * an ignore removes only those entries. The record is a separate event
- * because clients rewrite `m.ignored_user_list` whole (matrix-js-sdk's
- * `setIgnoredUsers` drops any extra key), which would lose a marker kept inside it.
+ * Whose lists name whom is host policy.
  */
-import { matrixAsToken, type MatrixBridgeConfig } from './identity.js';
-import { matrixLocalpartFor } from './mxid.js';
+import { canonicalWebId } from '../mxid.js';
+import { bridgeTarget, hs, MatrixBridgeError } from './bridge.js';
+import type { MatrixBridgeConfig } from './identity.js';
+import { matrixMxidFor } from './mxid.js';
 
 const IGNORED_USER_LIST = 'm.ignored_user_list';
-const DEFAULT_REGISTRATION_PATH = 'infra/matrix/appservice.yaml';
 export const DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA = 'cm.linked.managed_ignores';
-
-const HS_URL = () => process.env.MATRIX_HS_URL || 'http://127.0.0.1:4148';
+/** Merges onto a concurrent write before giving up. */
+const MAX_MERGE_ATTEMPTS = 3;
 
 /** What happened to one person's ignore list. */
 export interface MatrixIgnoreResult {
@@ -25,32 +20,24 @@ export interface MatrixIgnoreResult {
   /**
    * `updated`: the list changed. `unchanged`: it already matched.
    * `no-account`: the person has no Matrix account yet, so nothing was written;
-   * `reconcileMatrixIgnores` (or `ignoredWebIdsFor`) applies it at provisioning.
+   * the bridge's `ignoredWebIdsFor` (or `reconcileMatrixIgnores`) applies it
+   * at provisioning.
    */
   status: 'updated' | 'unchanged' | 'no-account';
 }
 
-/** Why an ignore-list change failed. */
-export type MatrixIgnoreErrorKind = 'not-configured' | 'refused' | 'unreachable';
+/** Why an ignore-list change failed. `invalid`: an entry is not a WebID. */
+export type MatrixIgnoreErrorKind = 'invalid' | 'not-configured' | 'refused' | 'unreachable';
 
 /** An ignore-list change that did not happen. Never swallowed: the host decides whether to retry. */
-export class MatrixIgnoreError extends Error {
-  readonly kind: MatrixIgnoreErrorKind;
-  /** HTTP status from the homeserver, when it answered. */
-  readonly status?: number;
-  /** Matrix `errcode` from the homeserver, when it sent one. */
-  readonly errcode?: string;
-
+export class MatrixIgnoreError extends MatrixBridgeError<MatrixIgnoreErrorKind> {
   constructor(
     kind: MatrixIgnoreErrorKind,
     message: string,
     details: { status?: number; errcode?: string; cause?: unknown } = {},
   ) {
-    super(message, details.cause === undefined ? undefined : { cause: details.cause });
+    super(kind, message, details);
     this.name = 'MatrixIgnoreError';
-    this.kind = kind;
-    this.status = details.status;
-    this.errcode = details.errcode;
   }
 }
 
@@ -60,278 +47,287 @@ interface Target {
   recordType: string;
 }
 
-function asTokenFor(config: MatrixBridgeConfig): string {
-  const registrationPath = config.registrationPath ?? DEFAULT_REGISTRATION_PATH;
-  const asToken = matrixAsToken(registrationPath);
-  if (!asToken) {
-    throw new MatrixIgnoreError(
-      'not-configured',
-      `Matrix bridge is not configured (no as_token in env or ${registrationPath}) — run the bootstrap script.`,
-    );
-  }
-  return asToken;
+/** The package's claims, from its record event. */
+interface Claims {
+  users: Set<string>;
+  pending: Set<string>;
+  removing: Set<string>;
 }
 
-function requireWebId(webId: unknown, name: string): string {
-  if (typeof webId !== 'string' || !webId.trim()) {
-    throw new TypeError(`${name} requires a WebID`);
-  }
-  return webId;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const has = (list: Record<string, unknown>, mxid: string) =>
+  Object.prototype.hasOwnProperty.call(list, mxid);
+const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
+  a.size === b.size && [...a].every((value) => b.has(value));
+const sameKeys = (a: Record<string, unknown>, b: Record<string, unknown>) =>
+  sameSet(new Set(Object.keys(a)), new Set(Object.keys(b)));
+const sameClaims = (a: Claims, b: Claims) =>
+  sameSet(a.users, b.users) && sameSet(a.pending, b.pending) && sameSet(a.removing, b.removing);
+
+function refused(what: string, result?: { status: number; json: any }): MatrixIgnoreError {
+  const errcode = typeof result?.json?.errcode === 'string' ? result.json.errcode : undefined;
+  return new MatrixIgnoreError(
+    'refused',
+    `Matrix ignore failed (${what})${result ? `: ${errcode ?? result.status} ${result.json?.error ?? ''}` : ''}`.trim(),
+    { status: result?.status, errcode },
+  );
 }
 
-async function mxidOf(webId: string, config: MatrixBridgeConfig): Promise<string> {
-  return `@${await matrixLocalpartFor(webId, config)}:${config.serverName}`;
-}
-
-async function call(
-  method: 'GET' | 'PUT',
-  path: string,
-  asToken: string,
-  query = '',
-  body?: unknown,
-): Promise<{ ok: boolean; status: number; json: any }> {
-  let res: Response;
+async function call(method: 'GET' | 'PUT', path: string, target: Target, asUser = true, body?: unknown) {
   try {
-    res = await fetch(`${HS_URL()}/_matrix/client/v3${path}${query}`, {
-      method,
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${asToken}` },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
+    const query = asUser ? `?user_id=${encodeURIComponent(target.mxid)}` : '';
+    return await hs(path, body, target.asToken, query, method);
   } catch (cause) {
     throw new MatrixIgnoreError('unreachable', 'Matrix ignore failed: homeserver unreachable', { cause });
   }
-  const json: any = await res.json().catch(() => ({}));
-  return { ok: res.ok, status: res.status, json };
 }
 
-function refused(what: string, result: { status: number; json: any }): MatrixIgnoreError {
-  const errcode = typeof result.json?.errcode === 'string' ? result.json.errcode : undefined;
-  return new MatrixIgnoreError(
-    'refused',
-    `Matrix ignore failed (${what}): ${errcode ?? result.status} ${result.json?.error ?? ''}`.trim(),
-    { status: result.status, errcode },
-  );
-}
-
-/** Whether the homeserver knows the account. A missing profile (404) means no account yet. */
+/** Only `404 M_NOT_FOUND` from the profile endpoint means "no account yet"; any other failure is an error. */
 async function accountExists(target: Target): Promise<boolean> {
-  const result = await call('GET', `/profile/${encodeURIComponent(target.mxid)}`, target.asToken);
-  return result.status !== 404;
+  const result = await call('GET', `/profile/${encodeURIComponent(target.mxid)}`, target, false);
+  if (result.ok) return true;
+  if (result.status === 404 && result.json?.errcode === 'M_NOT_FOUND') return false;
+  throw refused('account lookup', result);
 }
 
-/** Read one account-data event as the person; absent is `{}`. */
+const accountDataPath = (target: Target, type: string) =>
+  `/user/${encodeURIComponent(target.mxid)}/account_data/${encodeURIComponent(type)}`;
+
+/** One account-data event, read as the person: absent is `{}`; anything unparseable refuses. */
 async function readAccountData(target: Target, type: string): Promise<Record<string, unknown>> {
-  const result = await call(
-    'GET',
-    `/user/${encodeURIComponent(target.mxid)}/account_data/${encodeURIComponent(type)}`,
-    target.asToken,
-    `?user_id=${encodeURIComponent(target.mxid)}`,
-  );
+  const result = await call('GET', accountDataPath(target, type), target);
   if (result.ok) {
-    return result.json && typeof result.json === 'object' && !Array.isArray(result.json) ? result.json : {};
+    if (!isRecord(result.json)) throw refused(`unparseable ${type}`, result);
+    return result.json;
   }
-  if (result.status === 404 || result.json?.errcode === 'M_NOT_FOUND') return {};
+  if (result.status === 404 && result.json?.errcode === 'M_NOT_FOUND') return {};
   throw refused(`read ${type}`, result);
 }
 
 async function writeAccountData(target: Target, type: string, content: Record<string, unknown>): Promise<void> {
-  const result = await call(
-    'PUT',
-    `/user/${encodeURIComponent(target.mxid)}/account_data/${encodeURIComponent(type)}`,
-    target.asToken,
-    `?user_id=${encodeURIComponent(target.mxid)}`,
-    content,
-  );
+  const result = await call('PUT', accountDataPath(target, type), target, true, content);
   if (!result.ok) throw refused(`write ${type}`, result);
 }
 
-const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
-  a.size === b.size && [...a].every((value) => b.has(value));
-
-type Change =
-  | { kind: 'add'; mxids: ReadonlySet<string> }
-  | { kind: 'remove'; mxids: ReadonlySet<string> }
-  | { kind: 'exact'; mxids: ReadonlySet<string> };
-
-/**
- * Read the person's list and the package's record, apply `change`, and write
- * back only what differs.
- *
- * Write order keeps a failure halfway safe. The record grows before the list
- * gains an entry, so an entry the package adds is never mistaken for the
- * person's own. The list loses an entry before the record does, so a removal
- * cut short leaves only a stale record line, which the next change clears.
- */
-async function applyChange(target: Target, change: Change): Promise<MatrixIgnoreResult> {
-  if (!(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
-
+async function readList(target: Target) {
   const content = await readAccountData(target, IGNORED_USER_LIST);
-  const rawIgnored = content.ignored_users;
-  const ignored: Record<string, unknown> =
-    rawIgnored && typeof rawIgnored === 'object' && !Array.isArray(rawIgnored)
-      ? { ...(rawIgnored as Record<string, unknown>) }
-      : {};
-  const recordContent = await readAccountData(target, target.recordType);
-  const managed = new Set(
-    Array.isArray(recordContent.users)
-      ? recordContent.users.filter((user): user is string => typeof user === 'string')
-      : [],
-  );
-
-  const wanted = new Set([...change.mxids].filter((mxid) => mxid !== target.mxid));
-  const toAdd = change.kind === 'remove' ? new Set<string>() : wanted;
-  const toRemove =
-    change.kind === 'add'
-      ? new Set<string>()
-      : change.kind === 'remove'
-        ? new Set([...wanted].filter((mxid) => managed.has(mxid)))
-        : new Set([...managed].filter((mxid) => !wanted.has(mxid)));
-
-  let listChanged = false;
-  const grown = new Set(managed);
-  for (const mxid of toAdd) {
-    if (Object.prototype.hasOwnProperty.call(ignored, mxid)) continue; // already ignored: the person's own or ours
-    ignored[mxid] = {};
-    grown.add(mxid);
-    listChanged = true;
-  }
-  for (const mxid of toRemove) {
-    if (!Object.prototype.hasOwnProperty.call(ignored, mxid)) continue;
-    delete ignored[mxid];
-    listChanged = true;
-  }
-  const final = new Set([...grown].filter((mxid) => !toRemove.has(mxid)));
-
-  const recordWith = (users: ReadonlySet<string>) => ({ ...recordContent, users: [...users].sort() });
-  if (!sameSet(grown, managed)) await writeAccountData(target, target.recordType, recordWith(grown));
-  if (listChanged) await writeAccountData(target, IGNORED_USER_LIST, { ...content, ignored_users: ignored });
-  if (!sameSet(final, grown)) await writeAccountData(target, target.recordType, recordWith(final));
-
-  return {
-    mxid: target.mxid,
-    status: listChanged || !sameSet(final, managed) ? 'updated' : 'unchanged',
-  };
+  const ignored = content.ignored_users ?? {};
+  if (!isRecord(ignored)) throw refused(`unparseable ${IGNORED_USER_LIST}`);
+  return { content, ignored: { ...ignored } };
 }
 
-// One change at a time per MXID in this process: each read-modify-write sees
-// the previous one's result, so concurrent changes for one person never lose
-// an entry.
+async function readClaims(target: Target): Promise<{ claims: Claims; rest: Record<string, unknown> }> {
+  const { users, pending, removing, ...rest } = await readAccountData(target, target.recordType);
+  const set = (value: unknown): Set<string> => {
+    if (value === undefined) return new Set();
+    if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string')) {
+      throw refused(`unparseable ${target.recordType}`);
+    }
+    return new Set(value);
+  };
+  return { claims: { users: set(users), pending: set(pending), removing: set(removing) }, rest };
+}
+
+const writeClaims = (target: Target, claims: Claims, rest: Record<string, unknown>) =>
+  writeAccountData(target, target.recordType, {
+    ...rest,
+    users: [...claims.users].sort(),
+    pending: [...claims.pending].sort(),
+    removing: [...claims.removing].sort(),
+  });
+
+/**
+ * Ownership protocol. The record event names the entries the package owns
+ * (`users`) and those it is adding (`pending`) or removing (`removing`). It is
+ * written before the list, and an entry becomes owned only after the list
+ * write succeeded and was read back. A `pending` or `removing` entry left by a
+ * call that failed midway is never trusted: if the entry is in the list it is
+ * the person's own and stays, otherwise it is forgotten. An owned entry the
+ * person removed is no longer owned. So no failure, retry or order of calls
+ * removes an ignore the person set; when ownership is unclear, the ignore
+ * stays. The list is re-read just before the write and verified after it; if
+ * another write landed in between, the package's additions are merged onto it
+ * and its removals are not repeated (an entry that came back is the person's).
+ */
+async function applyChange(
+  target: Target,
+  decide: (owned: ReadonlySet<string>) => { add: ReadonlySet<string>; remove: ReadonlySet<string> },
+): Promise<MatrixIgnoreResult> {
+  const before = await readList(target);
+  const { claims, rest } = await readClaims(target);
+  const owned = new Set([...claims.users].filter((mxid) => has(before.ignored, mxid)));
+  const decision = decide(owned);
+  const add = new Set([...decision.add].filter((mxid) => mxid !== target.mxid && !has(before.ignored, mxid)));
+  const remove = new Set([...decision.remove].filter((mxid) => owned.has(mxid)));
+  const kept = new Set([...owned].filter((mxid) => !remove.has(mxid)));
+
+  const announced: Claims = { users: kept, pending: add, removing: remove };
+  if (!sameClaims(announced, claims)) await writeClaims(target, announced, rest);
+
+  let final = before.ignored;
+  let listChanged = false;
+  const added = new Set<string>();
+  if (add.size || remove.size) {
+    // Re-read just before writing, so a client write can be lost only in one round trip.
+    let current = await readList(target);
+    for (const mxid of add) if (!has(current.ignored, mxid)) added.add(mxid); // there already: the person's own
+    let removing: ReadonlySet<string> = remove;
+    for (let attempt = 1; ; attempt++) {
+      const next = { ...current.ignored };
+      for (const mxid of added) next[mxid] = {};
+      for (const mxid of removing) delete next[mxid];
+      if (sameKeys(next, current.ignored)) {
+        final = current.ignored;
+        break;
+      }
+      await writeAccountData(target, IGNORED_USER_LIST, { ...current.content, ignored_users: next });
+      listChanged = true;
+      const check = await readList(target);
+      if (sameKeys(check.ignored, next)) {
+        final = check.ignored;
+        break;
+      }
+      if (attempt >= MAX_MERGE_ATTEMPTS) throw refused('the ignore list kept changing');
+      current = check;
+      removing = new Set();
+    }
+  }
+
+  const confirmed: Claims = {
+    users: new Set([...kept, ...added].filter((mxid) => has(final, mxid))),
+    pending: new Set(),
+    removing: new Set(),
+  };
+  if (!sameClaims(confirmed, announced)) await writeClaims(target, confirmed, rest);
+  return { mxid: target.mxid, status: listChanged ? 'updated' : 'unchanged' };
+}
+
+// One change at a time per person, in call order: a call joins its person's
+// queue before its first await. This process only; other processes are not
+// coordinated.
 const queues = new Map<string, Promise<unknown>>();
 
-function serialized<T>(mxid: string, task: () => Promise<T>): Promise<T> {
-  const previous = queues.get(mxid) ?? Promise.resolve();
+function serialized<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = queues.get(key) ?? Promise.resolve();
   const run = previous.then(task, task);
   const tail = run.then(
     () => undefined,
     () => undefined,
   );
-  queues.set(mxid, tail);
+  queues.set(key, tail);
   void tail.then(() => {
-    if (queues.get(mxid) === tail) queues.delete(mxid);
+    if (queues.get(key) === tail) queues.delete(key);
   });
   return run;
 }
 
-async function targetFor(webId: string, config: MatrixBridgeConfig, asToken: string): Promise<Target> {
-  return {
-    asToken,
-    mxid: await mxidOf(webId, config),
-    recordType: config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA,
-  };
+const queueKey = (canonical: string, config: MatrixBridgeConfig) =>
+  `${config.serverName}\n${config.idDerivation ?? 'public'}\n${canonical}`;
+
+/** The person whose list changes: a bad value is a caller error. */
+function personWebId(webId: unknown, name: string): string {
+  if (typeof webId !== 'string' || !webId.trim()) throw new TypeError(`${name} requires a WebID`);
+  return canonicalWebId(webId);
 }
 
-/** Resolve and validate one directed pair. */
-async function directedPair(from: string, to: string, name: string, config: MatrixBridgeConfig) {
-  requireWebId(from, name);
-  requireWebId(to, name);
-  const asToken = asTokenFor(config);
-  const [source, target] = await Promise.all([
-    targetFor(from, config, asToken),
-    targetFor(to, config, asToken),
-  ]);
-  if (source.mxid === target.mxid) throw new TypeError(`${name} requires two different people`);
-  return { source, target };
+/** Someone to ignore: a bad value is `MatrixIgnoreError` `invalid`. */
+function otherWebId(webId: unknown): string {
+  try {
+    if (typeof webId !== 'string' || !webId.trim()) throw new TypeError('not a WebID');
+    return canonicalWebId(webId);
+  } catch (cause) {
+    throw new MatrixIgnoreError('invalid', 'Matrix ignore failed: an entry is not a WebID', { cause });
+  }
 }
 
-const changeOne = (source: Target, otherMxid: string, on: boolean) =>
-  serialized(source.mxid, () =>
-    applyChange(source, { kind: on ? 'add' : 'remove', mxids: new Set([otherMxid]) }),
-  );
+async function targetFor(webId: string, config: MatrixBridgeConfig): Promise<Target> {
+  const { asToken, mxid } = await bridgeTarget(webId, config, (message) => new MatrixIgnoreError('not-configured', message));
+  return { asToken, mxid, recordType: config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA };
+}
 
 /**
- * Privileged server primitive. With `on: true`, `fromWebId` ignores `toWebId`
- * in Matrix: the homeserver stops sending `from` the events `to` sends, in
- * every room they share, and drops `to`'s invites to `from`. Only `from`'s
- * account data is written; `to`'s is never read or changed. With `on: false`,
- * the entry is removed only if this package added it; an ignore `from` set
- * themselves stays.
- *
- * Which direction a host applies is host policy. `from`'s own client can read
- * `from`'s list, so whoever is ignoring can see whom they ignore.
- *
- * Takes WebIDs and resolves them with the bridge's configured derivation.
- * Idempotent. If `from` has no Matrix account yet the result is `no-account`;
- * apply it at provisioning with `reconcileMatrixIgnores` or the bridge's
- * `ignoredWebIdsFor`. Throws `MatrixIgnoreError`.
+ * Privileged server primitive: `from` stops (`on: true`) or resumes (`on: false`) seeing `to`'s events.
+ * Writes only `from`'s account data, removes only an entry this package added, and is idempotent.
+ * `no-account` when `from` has no Matrix account yet. Throws `MatrixIgnoreError`.
  */
-export async function setMatrixIgnore(
+export function setMatrixIgnore(
   fromWebId: string,
   toWebId: string,
   on: boolean,
   config: MatrixBridgeConfig,
 ): Promise<MatrixIgnoreResult> {
-  if (typeof on !== 'boolean') throw new TypeError('setMatrixIgnore requires on: boolean');
-  const { source, target } = await directedPair(fromWebId, toWebId, 'setMatrixIgnore', config);
-  return changeOne(source, target.mxid, on);
+  try {
+    if (typeof on !== 'boolean') throw new TypeError('setMatrixIgnore requires on: boolean');
+    const from = personWebId(fromWebId, 'setMatrixIgnore');
+    const to = otherWebId(toWebId);
+    if (from === to) throw new TypeError('setMatrixIgnore requires two different people');
+    return serialized(queueKey(from, config), async () => {
+      const target = await targetFor(from, config);
+      if (!(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
+      const only = new Set([await matrixMxidFor(to, config)]);
+      const none = new Set<string>();
+      return applyChange(target, () => (on ? { add: only, remove: none } : { add: none, remove: only }));
+    });
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }
 
-/**
- * Convenience over `setMatrixIgnore` in both directions: `a` ignores `b` and
- * `b` ignores `a`. Note that `b`'s own list then names `a`, and the reverse.
- *
- * Both sides are attempted even when one fails; the first failure is then
- * thrown as a `MatrixIgnoreError`.
- */
-export async function setMatrixMutualIgnore(
-  a: string,
-  b: string,
-  on: boolean,
+function reconcile(
+  webId: string,
+  ignoredWebIds: Iterable<string>,
   config: MatrixBridgeConfig,
-): Promise<{ a: MatrixIgnoreResult; b: MatrixIgnoreResult }> {
-  if (typeof on !== 'boolean') throw new TypeError('setMatrixMutualIgnore requires on: boolean');
-  const { source: targetA, target: targetB } = await directedPair(a, b, 'setMatrixMutualIgnore', config);
-  const [resultA, resultB] = await Promise.allSettled([
-    changeOne(targetA, targetB.mxid, on),
-    changeOne(targetB, targetA.mxid, on),
-  ]);
-  if (resultA.status === 'rejected') throw resultA.reason;
-  if (resultB.status === 'rejected') throw resultB.reason;
-  return { a: resultA.value, b: resultB.value };
+  probeAccount: boolean,
+): Promise<MatrixIgnoreResult> {
+  try {
+    const person = personWebId(webId, 'reconcileMatrixIgnores');
+    if (!ignoredWebIds || typeof (ignoredWebIds as Iterable<string>)[Symbol.iterator] !== 'function') {
+      throw new MatrixIgnoreError('invalid', 'Matrix ignore failed: the ignore list is not iterable');
+    }
+    const others = new Set<string>();
+    for (const other of ignoredWebIds) {
+      const canonical = otherWebId(other);
+      if (canonical !== person) others.add(canonical);
+    }
+    return serialized(queueKey(person, config), async () => {
+      const target = await targetFor(person, config);
+      if (probeAccount && !(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
+      const wanted = new Set(await Promise.all([...others].map((other) => matrixMxidFor(other, config))));
+      return applyChange(target, (owned) => ({
+        add: wanted,
+        remove: new Set([...owned].filter((mxid) => !wanted.has(mxid))),
+      }));
+    });
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }
 
 /**
- * Privileged server primitive. Make the entries this package manages in the
+ * Privileged server primitive. Make the entries this package owns in the
  * person's ignore list exactly `ignoredWebIds`: add the missing ones, remove
- * the package's entries that are no longer listed, and leave the person's own
- * ignores alone. Call it when a Matrix account is provisioned, with the people
- * the host decides this person ignores.
+ * owned entries no longer listed, and leave the person's own ignores alone.
+ * Call it for each affected person when the host's blocks change, and at
+ * provisioning (or set the bridge's `ignoredWebIdsFor`). The host decides
+ * whose lists name whom.
  *
- * A person without an account is `no-account`. Throws `MatrixIgnoreError`.
+ * `no-account` when the person has no Matrix account yet. Throws
+ * `MatrixIgnoreError` (`invalid` for an entry that is not a WebID).
  */
-export async function reconcileMatrixIgnores(
+export function reconcileMatrixIgnores(
   webId: string,
   ignoredWebIds: Iterable<string>,
   config: MatrixBridgeConfig,
 ): Promise<MatrixIgnoreResult> {
-  requireWebId(webId, 'reconcileMatrixIgnores');
-  if (!ignoredWebIds || typeof (ignoredWebIds as Iterable<string>)[Symbol.iterator] !== 'function') {
-    throw new TypeError('reconcileMatrixIgnores requires an iterable of WebIDs');
-  }
-  const asToken = asTokenFor(config);
-  const target = await targetFor(webId, config, asToken);
-  const others = new Set<string>();
-  for (const other of ignoredWebIds) {
-    others.add(await mxidOf(requireWebId(other, 'reconcileMatrixIgnores'), config));
-  }
-  return serialized(target.mxid, () => applyChange(target, { kind: 'exact', mxids: others }));
+  return reconcile(webId, ignoredWebIds, config, true);
+}
+
+/** @internal The mint path: the account was just registered or logged in, so there is no existence probe. */
+export function reconcileMatrixIgnoresForMint(
+  webId: string,
+  ignoredWebIds: Iterable<string>,
+  config: MatrixBridgeConfig,
+): Promise<MatrixIgnoreResult> {
+  return reconcile(webId, ignoredWebIds, config, false);
 }

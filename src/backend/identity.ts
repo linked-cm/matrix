@@ -8,9 +8,19 @@
  * The as_token NEVER reaches a client; callers receive only their own
  * user-scoped access token.
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  bridgeTarget,
+  DEFAULT_REGISTRATION_PATH,
+  hs,
+  HS_URL,
+  MatrixBridgeError,
+  matrixAsToken,
+  matrixHsToken,
+} from './bridge.js';
+import { reconcileMatrixIgnoresForMint } from './ignores.js';
 import { matrixLocalpartFor, type MatrixIdDerivationConfig } from './mxid.js';
+
+export { matrixAsToken, matrixHsToken };
 
 export interface MatrixIdentity {
   webId: string;
@@ -35,82 +45,29 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
    */
   recordIdentity?: (webId: string, mxid: string) => Promise<unknown>;
   /**
-   * Account-data type in which `setMatrixIgnore`, `setMatrixMutualIgnore` and
+   * Account-data type in which `setMatrixIgnore` and
    * `reconcileMatrixIgnores` record the `m.ignored_user_list` entries they
    * wrote. Defaults to `cm.linked.managed_ignores`.
    */
   managedIgnoresAccountDataType?: string;
   /**
-   * The people this person ignores, as the host decides (the host chooses
-   * whose lists name whom). When set, every `ensureMatrixSession` reconciles the person's ignore list
-   * with it (`reconcileMatrixIgnores`) before returning the session, so an
-   * ignore set while the person had no account applies once they have one.
-   * If that fails, the session is refused and the device just minted is
-   * removed. Unset: sessions are minted exactly as before.
+   * The people this person ignores, as the host decides: the host chooses
+   * whose lists name whom. When set, every `ensureMatrixSession` reconciles
+   * the person's ignore list with it (`reconcileMatrixIgnores`) before
+   * returning the session, so an ignore decided while the person had no
+   * account applies once they have one. If that fails for any reason,
+   * including an entry that is not a WebID (`MatrixIgnoreError` `invalid`),
+   * the session is refused and the device just minted is removed. Unset:
+   * sessions are minted exactly as before.
    */
   ignoredWebIdsFor?: (webId: string) => Iterable<string> | Promise<Iterable<string>>;
 }
 
-const DEFAULT_REGISTRATION_PATH = 'infra/matrix/appservice.yaml';
 const DEFAULT_WEBID_ACCOUNT_DATA = 'cm.linked.webid';
 
-const HS_URL = () => process.env.MATRIX_HS_URL || 'http://127.0.0.1:4148';
 /** What BROWSERS should dial: the public domain when fronted by Caddy
  *  (staging/prod), else the loopback that local dev genuinely exposes. */
 const HS_PUBLIC_URL = () => process.env.MATRIX_PUBLIC_URL || HS_URL();
-
-/** Read one token from env, else from the generated appservice registration. */
-function readToken(
-  envName: string,
-  field: 'as_token' | 'hs_token',
-  registrationPath: string,
-): string | null {
-  if (process.env[envName]) return process.env[envName]!;
-  try {
-    const yaml = readFileSync(join(process.cwd(), registrationPath), 'utf8');
-    return yaml.match(new RegExp(`^${field}:\\s*"([^"]+)"`, 'm'))?.[1] ?? null;
-  } catch {
-    return null; // homeserver not provisioned — bridge disabled
-  }
-}
-
-const asTokenCache = new Map<string, string | null>();
-const hsTokenCache = new Map<string, string | null>();
-
-/** as_token from env (staging/prod) or the generated registration (local dev). */
-export function matrixAsToken(registrationPath = DEFAULT_REGISTRATION_PATH): string | null {
-  if (!asTokenCache.has(registrationPath)) {
-    asTokenCache.set(registrationPath, readToken('MATRIX_AS_TOKEN', 'as_token', registrationPath));
-  }
-  return asTokenCache.get(registrationPath)!;
-}
-
-/** hs_token: how the HOMESERVER authenticates itself to our appservice endpoints. */
-export function matrixHsToken(registrationPath = DEFAULT_REGISTRATION_PATH): string | null {
-  if (!hsTokenCache.has(registrationPath)) {
-    hsTokenCache.set(registrationPath, readToken('MATRIX_HS_TOKEN', 'hs_token', registrationPath));
-  }
-  return hsTokenCache.get(registrationPath)!;
-}
-
-async function hs(
-  path: string,
-  body: unknown,
-  token: string,
-  query = '',
-  method: 'POST' | 'DELETE' = 'POST',
-) {
-  const res = await fetch(`${HS_URL()}/_matrix/client/v3${path}${query}`, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(body),
-  });
-  const json: any = await res.json().catch(() => ({}));
-  return { ok: res.ok, status: res.status, json };
-}
 
 // Process-local bookkeeping so a revocation cannot be outrun by a mint for the
 // same puppet: mints in flight when a revocation starts are awaited and
@@ -240,19 +197,26 @@ async function mintSession(
 
   if (config.ignoredWebIdsFor) {
     try {
-      const { reconcileMatrixIgnores } = await import('./ignores.js');
-      await reconcileMatrixIgnores(webId, await config.ignoredWebIdsFor(webId), config);
+      const ignoredWebIds = await config.ignoredWebIdsFor(webId);
+      // The account was just registered or logged in, so no existence probe.
+      const result = await reconcileMatrixIgnoresForMint(webId, ignoredWebIds, config);
+      if (result.status === 'no-account') throw new Error('Matrix account missing after provisioning');
     } catch (cause) {
-      // Never hand out a session whose ignores are not in place. Remove the
-      // device just minted (best effort) so no unused token stays valid.
-      await hs(
+      // Never hand out a session whose ignores are not in place, and remove
+      // the device just minted so no unused token stays valid.
+      const removed = await hs(
         `/devices/${encodeURIComponent(deviceId)}`,
         {},
         asToken,
         `?user_id=${encodeURIComponent(mxid)}`,
         'DELETE',
-      ).catch(() => {});
-      throw new Error('Matrix session refused: the ignore list could not be applied.', { cause });
+      ).catch((error: unknown) => ({ ok: false, status: 0, json: undefined, error }));
+      let leftover = '';
+      if (!removed.ok) {
+        leftover = ` The new device ${deviceId} could not be removed (${(removed.json?.errcode ?? removed.status) || 'unreachable'}).`;
+        console.warn('[matrix:identity] refused session left a device:', deviceId, removed.json?.errcode ?? removed.status);
+      }
+      throw new Error(`Matrix session refused: the ignore list could not be applied.${leftover}`, { cause });
     }
   }
 
@@ -274,38 +238,19 @@ export type MatrixRevocationErrorKind =
   | 'unreachable';
 
 /** A revocation that did not happen. Never swallowed: the host decides whether to retry. */
-export class MatrixRevocationError extends Error {
-  readonly kind: MatrixRevocationErrorKind;
-  /** HTTP status from the homeserver, when it answered. */
-  readonly status?: number;
-  /** Matrix `errcode` from the homeserver, when it sent one. */
-  readonly errcode?: string;
-
+export class MatrixRevocationError extends MatrixBridgeError<MatrixRevocationErrorKind> {
   constructor(
     kind: MatrixRevocationErrorKind,
     message: string,
     details: { status?: number; errcode?: string; cause?: unknown } = {},
   ) {
-    super(message, details.cause === undefined ? undefined : { cause: details.cause });
+    super(kind, message, details);
     this.name = 'MatrixRevocationError';
-    this.kind = kind;
-    this.status = details.status;
-    this.errcode = details.errcode;
   }
 }
 
-async function revocationTarget(webId: string, config: MatrixBridgeConfig) {
-  const registrationPath = config.registrationPath ?? DEFAULT_REGISTRATION_PATH;
-  const asToken = matrixAsToken(registrationPath);
-  if (!asToken) {
-    throw new MatrixRevocationError(
-      'not-configured',
-      `Matrix bridge is not configured (no as_token in env or ${registrationPath}) — run the bootstrap script.`,
-    );
-  }
-  const localpart = await matrixLocalpartFor(webId, config);
-  return { asToken, mxid: `@${localpart}:${config.serverName}` };
-}
+const revocationTarget = (webId: string, config: MatrixBridgeConfig) =>
+  bridgeTarget(webId, config, (message) => new MatrixRevocationError('not-configured', message));
 
 /** One appservice call asserted as `mxid`; any failure becomes a typed error. */
 async function revokeCall(

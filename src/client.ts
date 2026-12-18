@@ -75,7 +75,10 @@ export interface MatrixMessagingOptions {
    * `m.ignored_user_list`. The homeserver filters ignored users by transport
    * sender only, and in a relay-locked room every visible event is sent by the
    * relay, so without this an ignored person's relayed messages, reactions,
-   * edits and poll votes still show. Off by default.
+   * edits and poll votes still show. Off by default. Unlike
+   * `@linked.cm/messaging`'s `blockedAuthorIds`, which hides messages by
+   * author, it also covers reactions, votes, edits and typing, and needs no
+   * MXIDs from the host (keyed hosts have none in the browser).
    */
   hideIgnoredActors?: boolean;
 }
@@ -154,7 +157,7 @@ function snapshotRoom(
   ignored?: ReadonlySet<string>
 ): RoomSnapshot {
   const isIgnored = (sender: string) =>
-    Boolean(ignored?.size) && sender !== myMxid && ignored!.has(sender);
+    sender !== myMxid && !!ignored?.has(sender);
   const state = room.currentState;
   const get = (type: string, key = '') => state?.getStateEvents?.(type, key);
   const marker = get(config.roomMarkerType)?.getContent?.();

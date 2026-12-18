@@ -108,7 +108,7 @@ async function connect(): Promise<void> {
       requireEnforcement,
       enforcementHeaders: headers,
       enforcementCredentials: credentials,
-      ...(hideIgnoredActors ? { hideIgnoredActors } : {}),
+      hideIgnoredActors,
     });
     if (generation !== connectGeneration) {
       transport.stop();
