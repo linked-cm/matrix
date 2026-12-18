@@ -24,7 +24,12 @@ export {
   type MatrixNamespaceConfig,
 } from './config.js';
 
-export { isSubjectMxid, localpartForWebId, mxidForWebId } from './mxid.js';
+export {
+  isRelayIdentityMxid,
+  isSubjectMxid,
+  localpartForWebId,
+  mxidForWebId,
+} from './mxid.js';
 
 export {
   aggregatePolls,

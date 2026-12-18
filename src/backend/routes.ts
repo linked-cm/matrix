@@ -13,6 +13,7 @@ import {
   type MatrixIdentity,
 } from './identity.js';
 import type { MatrixEnforcementSession } from '../enforcement.js';
+import { isRelayIdentityLocalpart } from '../mxid.js';
 import { assertMatrixIdDerivation } from './mxid.js';
 
 /** Enough of an incoming request for the session route. Only `body` is read. */
@@ -82,6 +83,7 @@ export interface MatrixSessionHandlerOptions {
   idKey?: MatrixBridgeConfig['idKey'];
   managedIgnoresAccountDataType?: MatrixBridgeConfig['managedIgnoresAccountDataType'];
   ignoredWebIdsFor?: MatrixBridgeConfig['ignoredWebIdsFor'];
+  relayIdentities?: MatrixBridgeConfig['relayIdentities'];
   /**
    * Mandatory relay enforcement. The session is refused unless `assertActive`
    * confirms that the relay route and room-locking infrastructure are healthy.
@@ -133,6 +135,8 @@ function bridgeConfigOf(
     config.managedIgnoresAccountDataType = options.managedIgnoresAccountDataType;
   if (options.ignoredWebIdsFor !== undefined)
     config.ignoredWebIdsFor = options.ignoredWebIdsFor;
+  if (options.relayIdentities !== undefined)
+    config.relayIdentities = options.relayIdentities;
   return config;
 }
 
@@ -259,6 +263,13 @@ export function createMatrixSessionHandler(
       }
       const displayName = await displayNameFor(req, options, body);
       const identity = await ensure(sessionWebId, displayName);
+      // A relay identity is never signed in, whatever an injected bridge returns.
+      if (
+        typeof identity?.mxid === 'string' &&
+        isRelayIdentityLocalpart(identity.mxid.slice(1).split(':')[0])
+      ) {
+        return res.status(502).json({ error: 'matrix-session-refused' });
+      }
       if (!options.enforcement) return res.status(200).json(identity);
       const { assertActive: _assertActive, ...enforcement } =
         options.enforcement;

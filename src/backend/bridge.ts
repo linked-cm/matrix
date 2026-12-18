@@ -5,7 +5,19 @@
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isRelayIdentityLocalpart } from '../mxid.js';
 import { matrixLocalpartFor, type MatrixIdDerivationConfig } from './mxid.js';
+
+/**
+ * Refuse a relay identity where a person's main account is meant. Relay
+ * identities are never signed in, signed out or given account data by these
+ * paths; the main derivation cannot produce one, and this keeps it so.
+ */
+export function assertNotRelayIdentity(localpart: string, refused: (message: string) => Error): void {
+  if (isRelayIdentityLocalpart(localpart)) {
+    throw refused('Matrix bridge refused: a relay identity is never a session, revocation or ignore-list account.');
+  }
+}
 
 export const DEFAULT_REGISTRATION_PATH = 'infra/matrix/appservice.yaml';
 
@@ -96,6 +108,7 @@ export async function bridgeTarget(
   webId: string,
   config: MatrixIdDerivationConfig & { serverName: string; registrationPath?: string },
   notConfigured: (message: string) => Error,
+  refused: (message: string) => Error = (message) => new Error(message),
 ): Promise<{ asToken: string; mxid: string }> {
   const registrationPath = config.registrationPath ?? DEFAULT_REGISTRATION_PATH;
   const asToken = matrixAsToken(registrationPath);
@@ -105,5 +118,6 @@ export async function bridgeTarget(
     );
   }
   const localpart = await matrixLocalpartFor(webId, config);
+  assertNotRelayIdentity(localpart, refused);
   return { asToken, mxid: `@${localpart}:${config.serverName}` };
 }

@@ -7,7 +7,7 @@
 import { canonicalWebId } from '../mxid.js';
 import { bridgeTarget, hs, MatrixBridgeError } from './bridge.js';
 import type { MatrixBridgeConfig } from './identity.js';
-import { matrixMxidFor } from './mxid.js';
+import { matrixMxidFor, relayMxidFor } from './mxid.js';
 
 const IGNORED_USER_LIST = 'm.ignored_user_list';
 export const DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA = 'cm.linked.managed_ignores';
@@ -276,7 +276,12 @@ function otherWebId(webId: unknown): string {
 }
 
 async function targetFor(webId: string, config: MatrixBridgeConfig): Promise<Target> {
-  const { asToken, mxid } = await bridgeTarget(webId, config, (message) => new MatrixIgnoreError('not-configured', message));
+  const { asToken, mxid } = await bridgeTarget(
+    webId,
+    config,
+    (message) => new MatrixIgnoreError('not-configured', message),
+    (message) => new MatrixIgnoreError('refused', message),
+  );
   return { asToken, mxid, recordType: config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA };
 }
 
@@ -300,10 +305,18 @@ export function setMatrixIgnore(
       const target = await targetFor(from, config);
       if (!(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
       const other = await matrixMxidFor(to, config);
+      // A relay identity is named only with `relayIdentities`; an unblock
+      // always lifts it, so turning the option off never strands one.
+      const relay = await relayMxidFor(to, config);
       return applyChange(target, (stored) => {
         const wanted = new Set(stored);
-        if (on) wanted.add(other);
-        else wanted.delete(other);
+        if (on) {
+          wanted.add(other);
+          if (config.relayIdentities === true) wanted.add(relay);
+        } else {
+          wanted.delete(other);
+          wanted.delete(relay);
+        }
         return wanted;
       });
     });
@@ -337,7 +350,17 @@ function reconcile(
       const others = typeof source === 'function' ? webIdsOf(await source(), person) : source;
       const target = await targetFor(person, config);
       if (probeAccount && !(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
-      const wanted = new Set(await Promise.all([...others].map((other) => matrixMxidFor(other, config))));
+      const wanted = new Set(
+        (
+          await Promise.all(
+            [...others].map(async (other) =>
+              config.relayIdentities === true
+                ? [await matrixMxidFor(other, config), await relayMxidFor(other, config)]
+                : [await matrixMxidFor(other, config)],
+            ),
+          )
+        ).flat(),
+      );
       return applyChange(target, () => wanted);
     });
   } catch (error) {

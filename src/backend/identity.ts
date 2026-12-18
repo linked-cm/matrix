@@ -9,6 +9,7 @@
  * user-scoped access token.
  */
 import {
+  assertNotRelayIdentity,
   bridgeTarget,
   DEFAULT_REGISTRATION_PATH,
   hs,
@@ -61,6 +62,22 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
    * sessions are minted exactly as before.
    */
   ignoredWebIdsFor?: (webId: string) => Iterable<string> | Promise<Iterable<string>>;
+  /**
+   * Relay identities (opt-in). When `true`, every ignore entry the package
+   * writes for a counterpart (`setMatrixIgnore`, `reconcileMatrixIgnores`,
+   * `ignoredWebIdsFor` at mint) names both their main id and their relay
+   * identity (`relayMxidFor`), so the homeserver also drops what the relay
+   * sent as them. Unset: ignore lists name main ids only, exactly as before.
+   */
+  relayIdentities?: boolean;
+  /**
+   * `sendAsRelayIdentity`: the most bytes the room's power-levels `users`
+   * map may take, serialized, after a relay identity is added. Past it the
+   * post falls back to the relay bot. Default 30000 (Continuwuity refuses
+   * events over 65535 bytes, and a power-levels update carries the previous
+   * content too).
+   */
+  relayIdentityUsersLimitBytes?: number;
 }
 
 const DEFAULT_WEBID_ACCOUNT_DATA = 'cm.linked.webid';
@@ -106,6 +123,7 @@ export async function ensureMatrixSession(
   // Configured derivation: `keyed` mode throws here, before any homeserver
   // call, when the key is missing or short.
   const localpart = await matrixLocalpartFor(webId, config);
+  assertNotRelayIdentity(localpart, (message) => new Error(message));
   const mxid = `@${localpart}:${config.serverName}`;
   if (revoking.has(mxid)) {
     throw new Error('Matrix session refused: this person\'s sessions are being revoked.');
@@ -249,7 +267,12 @@ export class MatrixRevocationError extends MatrixBridgeError<MatrixRevocationErr
 }
 
 const revocationTarget = (webId: string, config: MatrixBridgeConfig) =>
-  bridgeTarget(webId, config, (message) => new MatrixRevocationError('not-configured', message));
+  bridgeTarget(
+    webId,
+    config,
+    (message) => new MatrixRevocationError('not-configured', message),
+    (message) => new MatrixRevocationError('refused', message),
+  );
 
 /** One appservice call asserted as `mxid`; any failure becomes a typed error. */
 async function revokeCall(
