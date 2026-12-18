@@ -13,7 +13,7 @@
  * a post sent by the bot when the room's power levels are full, is chosen
  * before the send and reported (`via: 'bot-room-full'`).
  */
-import { canonicalWebId, isRelayIdentityMxid, isSubjectMxid } from '../mxid.js';
+import { canonicalWebId, isRelayIdentityMxid } from '../mxid.js';
 import { DEFAULT_REGISTRATION_PATH, hs, MatrixBridgeError, matrixAsToken } from './bridge.js';
 import { DEFAULT_MATRIX_ACTOR_FIELD } from './enforcement.js';
 import type { MatrixBridgeConfig } from './identity.js';
@@ -26,8 +26,9 @@ import { matrixMxidFor, relayLocalpartFor } from './mxid.js';
  * - `unreachable`: the homeserver did not answer.
  * - `refused`: the homeserver answered with an error.
  * - `forbidden`: the relay identity may not send here: banned from the room,
- *   given a level below the send level, or the room is locked for this event
- *   type. Never retried as the bot.
+ *   muted (an entry at or below `users_default`), the room is locked for this
+ *   event type, or the send level is at or above `state_default`. Never
+ *   retried as the bot.
  * - `room-full`: an edit or redaction of a relay-identity event needs that
  *   identity's power level, and the room's levels are full.
  * - `not-own-event`: the edited or redacted event was sent neither by this
@@ -83,7 +84,11 @@ export interface MatrixRelayIdentitySend {
    * is sent as its original's sender.
    */
   content: Record<string, unknown>;
-  /** The host's transaction id: a retry with the same id never sends twice. */
+  /**
+   * The host's transaction id. A retry with the same id reuses the sender
+   * chosen first (within this process's last 10,000 sends) and the same
+   * transaction id, so the homeserver keeps one event.
+   */
   txnId: string;
   /** The relay identity's display name, set when given and changed. Cosmetic. */
   displayName?: string;
@@ -93,8 +98,9 @@ export interface MatrixRelayIdentitySend {
 export interface MatrixRelayIdentityOptions {
   /**
    * The power level the relay identity gets in this room. Defaults to the
-   * room's `events_default`. Must be below the room's `state_default`, so a
-   * relay identity can never change room state.
+   * room's `events_default`. A level at or above the room's `state_default`
+   * is refused. (The package never sends state as a relay identity; per-type
+   * state levels in `events` are not checked.)
    */
   sendLevel?: number;
   /** The relay's author stamp field. Defaults to `cm.linked.actor`. */
@@ -260,11 +266,71 @@ function parseLevels(json: unknown, result: { status: number; json: any }): Leve
   return parsed;
 }
 
+/** JSON with object keys sorted, for comparing two contents. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (isRecord(value)) {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+const forbidden = (message: string, step: MatrixRelayIdentityStep = 'levels-read') =>
+  new MatrixRelayIdentityError('forbidden', `Matrix relay identity: ${message}`, { step });
+
+/** Continuwuity refuses events over this many bytes, `unsigned.prev_content` included. */
+const MAX_EVENT_BYTES = 65_535;
+/** Room for the event envelope (ids, hashes, signatures, `unsigned`) around the two contents. */
+const EVENT_ENVELOPE_BYTES = 4_096;
+/** Rewrites onto a levels write that landed in between before giving up. */
+const MAX_LEVEL_WRITES = 3;
+
+type LevelPlan = { kind: 'ready' } | { kind: 'full' } | { kind: 'write'; content: Record<string, unknown> };
+
+/**
+ * What the relay identity needs from `levels`. Listed at or below
+ * `users_default` is a mute, never raised; listed above it but below the send
+ * level is an earlier grant, raised when the send level rose.
+ */
+function planLevel(
+  levels: Levels,
+  ra: string,
+  eventType: string,
+  options: MatrixRelayIdentityOptions,
+  limit: number,
+  result: { status: number; json: any },
+): LevelPlan {
+  const sendLevel = options.sendLevel ?? levels.eventsDefault;
+  const listed = own(levels.users, ra);
+  if (listed && !isLevel(levels.users[ra])) throw refused('levels-read', result);
+  const current = listed ? (levels.users[ra] as number) : levels.usersDefault;
+  const typeLevel = levels.events[eventType];
+  const required = isLevel(typeLevel) ? typeLevel : levels.eventsDefault;
+  if (current >= required) return { kind: 'ready' };
+  if (listed && current <= levels.usersDefault) throw forbidden('it is muted in this room (its level is at or below users_default)');
+  if (Math.max(current, sendLevel) < required) throw forbidden(`the room is locked for ${eventType}`);
+  if (sendLevel >= levels.stateDefault) {
+    throw forbidden(`send level ${sendLevel} is at or above state_default ${levels.stateDefault}`);
+  }
+  const users = { ...levels.users, [ra]: sendLevel };
+  const content = { ...levels.content, users };
+  if (bytes(users) > limit || bytes(content) + bytes(levels.content) + EVENT_ENVELOPE_BYTES > MAX_EVENT_BYTES) {
+    return { kind: 'full' };
+  }
+  return { kind: 'write', content };
+}
+
 /**
  * Give the relay identity a level that lets it send `eventType`, by
  * read-modify-write of the room's current levels (never rebuilt: room v12
  * refuses a levels event that lists the creator). One write per room at a
- * time in this process. `full` when the `users` map would pass the limit.
+ * time in this process. After each write the package reads back what it
+ * replaced (`unsigned.prev_content`): a write that landed in between, from
+ * another process or a moderator, is put back with the entry added (or put
+ * back alone when it mutes the relay identity).
  */
 function ensureLevel(
   asToken: string,
@@ -278,40 +344,55 @@ function ensureLevel(
     const path = `/rooms/${enc(roomId)}/state/${POWER_LEVELS}/`;
     const read = await call('levels-read', 'GET', path, asToken);
     if (!read.ok) throw refused('levels-read', read);
-    const levels = parseLevels(read.json, read);
-    const sendLevel = options.sendLevel ?? levels.eventsDefault;
-    const listed = own(levels.users, ra);
-    if (listed && !isLevel(levels.users[ra])) throw refused('levels-read', read);
-    const current = listed ? (levels.users[ra] as number) : levels.usersDefault;
-    // An entry below the send level was set on purpose (a mute): never raised.
-    if (listed && current < sendLevel) {
-      throw new MatrixRelayIdentityError('forbidden', 'Matrix relay identity: its level in this room is below the send level', {
-        step: 'levels-read',
-      });
+    let base = parseLevels(read.json, read);
+    let expected: unknown = read.json;
+    for (let attempt = 1; ; attempt++) {
+      let plan: LevelPlan;
+      let refusal: unknown;
+      let outcome: 'ready' | 'full' = 'ready';
+      try {
+        plan = planLevel(base, ra, eventType, options, limit, read);
+      } catch (error) {
+        if (attempt === 1) throw error;
+        // Our write replaced one that refuses the relay identity (a mute, a lock): put it back as it was.
+        refusal = error;
+        plan = { kind: 'write', content: base.content };
+      }
+      if (attempt === 1 && plan.kind !== 'write') return plan.kind;
+      if (plan.kind !== 'write') {
+        // Our write replaced one that needs no entry, or has no room for one: put it back as it was.
+        outcome = plan.kind;
+        plan = { kind: 'write', content: base.content };
+      }
+      const write = await call('levels-write', 'PUT', path, asToken, undefined, plan.content);
+      const eventId = write.json?.event_id;
+      if (!write.ok || typeof eventId !== 'string') throw refused('levels-write', write);
+      const written = await call('levels-write', 'GET', `/rooms/${enc(roomId)}/event/${enc(eventId)}`, asToken);
+      if (!written.ok) throw refused('levels-write', written);
+      const replaced = written.json?.unsigned?.prev_content;
+      if (!isRecord(replaced)) {
+        console.warn('[matrix:relay] the homeserver did not say which power levels a write replaced; not verified');
+      } else if (canonical(replaced) !== canonical(expected)) {
+        if (attempt >= MAX_LEVEL_WRITES) {
+          throw new MatrixRelayIdentityError('refused', 'Matrix relay identity: the room power levels kept changing', {
+            step: 'levels-write',
+          });
+        }
+        base = parseLevels(replaced, written);
+        expected = plan.content;
+        continue;
+      }
+      if (refusal) throw refusal;
+      return outcome;
     }
-    const typeLevel = levels.events[eventType];
-    const required = isLevel(typeLevel) ? typeLevel : levels.eventsDefault;
-    if (Math.max(current, sendLevel) < required) {
-      throw new MatrixRelayIdentityError('forbidden', `Matrix relay identity: the room is locked for ${eventType}`, {
-        step: 'levels-read',
-      });
-    }
-    if (current >= required) return 'ready';
-    if (sendLevel >= levels.stateDefault) {
-      throw new MatrixRelayIdentityError(
-        'forbidden',
-        `Matrix relay identity: send level ${sendLevel} would let it change room state (state_default ${levels.stateDefault})`,
-        { step: 'levels-read' },
-      );
-    }
-    const users = { ...levels.users, [ra]: sendLevel };
-    if (bytes(users) > limit) return 'full';
-    const write = await call('levels-write', 'PUT', path, asToken, undefined, { ...levels.content, users });
-    if (!write.ok) throw refused('levels-write', write);
-    return 'ready';
   });
 }
 
+/**
+ * Register the relay identity with `inhibit_login`. It must never hold a
+ * login: one the homeserver issued anyway is ended, and an account already
+ * there is checked for devices, which are signed out, before it is used.
+ */
 async function ensureRegistered(asToken: string, ra: string, localpart: string): Promise<void> {
   if (registered.has(ra)) return;
   const result = await call('register', 'POST', '/register', asToken, undefined, {
@@ -320,6 +401,11 @@ async function ensureRegistered(asToken: string, ra: string, localpart: string):
     inhibit_login: true,
   });
   if (!result.ok && result.json?.errcode !== 'M_USER_IN_USE') throw refused('register', result);
+  if (result.ok && result.json?.user_id !== undefined && result.json.user_id !== ra) {
+    throw new MatrixRelayIdentityError('refused', 'Matrix relay identity: the homeserver registered a different id', {
+      step: 'register',
+    });
+  }
   if (result.ok && typeof result.json?.access_token === 'string') {
     // A homeserver that ignored inhibit_login: end that login at once.
     const logout = await hs('/logout', {}, result.json.access_token).catch(() => ({ ok: false, status: 0, json: undefined }));
@@ -329,10 +415,14 @@ async function ensureRegistered(asToken: string, ra: string, localpart: string):
       });
     }
   }
-  if (result.ok && result.json?.user_id !== undefined && result.json.user_id !== ra) {
-    throw new MatrixRelayIdentityError('refused', 'Matrix relay identity: the homeserver registered a different id', {
-      step: 'register',
-    });
+  if (!result.ok) {
+    const devices = await call('register', 'GET', '/devices', asToken, ra);
+    if (!devices.ok || !isRecord(devices.json) || !Array.isArray(devices.json.devices)) throw refused('register', devices);
+    if (devices.json.devices.length) {
+      const logout = await call('register', 'POST', '/logout/all', asToken, ra, {});
+      if (!logout.ok) throw refused('register', logout);
+      console.warn('[matrix:relay] a relay identity had a login; it was signed out');
+    }
   }
   remember(registered, ra, true);
 }
@@ -408,9 +498,12 @@ async function deliver(
   input: MatrixRelayIdentitySend,
   target: string | undefined,
   asUser: string | undefined,
+  scope: string,
 ): Promise<string> {
   const room = enc(input.roomId);
-  const txn = enc(input.txnId);
+  // The bot's transaction ids are scoped to the author: the homeserver deduplicates per sender,
+  // so two people's bot-sent events with the same txnId must not collapse into one.
+  const txn = enc(asUser ? input.txnId : `relay.${scope}.${input.txnId}`);
   const result =
     input.eventType === REDACTION
       ? await call('send', 'PUT', `/rooms/${room}/redact/${enc(target!)}/${txn}`, asToken, asUser,
@@ -476,10 +569,13 @@ function validate(input: MatrixRelayIdentitySend, options: MatrixRelayIdentityOp
  * - Every event but a redaction must carry the author stamp; a stamp that is
  *   a main MXID on this server must be this person's.
  *
- * Idempotent per `txnId` within this process: a retry after any failure uses
- * the path chosen first and the same transaction id, and a finished call
- * returns its result again. Throws `MatrixRelayIdentityError`; nothing is
- * sent unless every step before the send succeeded.
+ * Idempotent per `txnId`: a retry after any failure uses the sender chosen
+ * first (remembered for this process's last 10,000 sends) and the same
+ * transaction id, so the homeserver keeps one event; the bot's transaction
+ * ids are scoped to the author. A redaction reads its target first and
+ * returns a redaction of it by the same sender that already landed. Throws
+ * `MatrixRelayIdentityError`; nothing is sent unless every step before the
+ * send succeeded.
  */
 export function sendAsRelayIdentity(
   input: MatrixRelayIdentitySend,
@@ -504,8 +600,15 @@ export function sendAsRelayIdentity(
     const localpart = await relayLocalpartFor(checked.webId, config);
     const ra = `@${localpart}:${config.serverName}`;
     if (!isRelayIdentityMxid(ra, config.serverName)) throw invalid('the relay identity id has an unexpected shape');
-    if (checked.stamp && isSubjectMxid(checked.stamp, config.serverName) && checked.stamp !== (await matrixMxidFor(checked.webId, config))) {
-      throw invalid("the author stamp names someone else's Matrix id");
+    // A stamp in the appservice's person namespace on this server must be this person's main id
+    // (never a relay identity, theirs included: clients then could not match it to the person).
+    if (
+      checked.stamp &&
+      checked.stamp.startsWith('@p_') &&
+      checked.stamp.endsWith(`:${config.serverName}`) &&
+      checked.stamp !== (await matrixMxidFor(checked.webId, config))
+    ) {
+      throw invalid("the author stamp names a Matrix id that is not this person's main id");
     }
     const key = `${config.serverName}\n${input.roomId}\n${ra}\n${input.txnId}`;
     const done = results.get(key);
@@ -515,8 +618,10 @@ export function sendAsRelayIdentity(
     const attempt = (async (): Promise<MatrixRelayIdentitySendResult> => {
       const chosen = paths.get(key);
       let path = chosen;
-      if (!path && checked.target !== undefined) {
-        const original = await call('original', 'GET', `/rooms/${enc(input.roomId)}/event/${enc(checked.target)}`, asToken);
+      let original: Awaited<ReturnType<typeof call>> | undefined;
+      // A redaction always reads its target, so a retry finds a redaction that already landed.
+      if (checked.target !== undefined && (!path || input.eventType === REDACTION)) {
+        original = await call('original', 'GET', `/rooms/${enc(input.roomId)}/event/${enc(checked.target)}`, asToken);
         if (!original.ok) {
           if (original.status === 404) {
             throw new MatrixRelayIdentityError('not-own-event', 'Matrix relay identity: the original event was not found', {
@@ -527,7 +632,9 @@ export function sendAsRelayIdentity(
           throw refused('original', original);
         }
         const sender = original.json?.sender;
-        if (sender === ra) path = 'relay-identity';
+        if (path) {
+          // Decided by an earlier attempt.
+        } else if (sender === ra) path = 'relay-identity';
         else if (typeof sender === 'string' && sender === (await botMxid(asToken))) path = 'bot-original';
         else {
           throw new MatrixRelayIdentityError('not-own-event', 'Matrix relay identity: the original was sent by someone else', {
@@ -557,8 +664,15 @@ export function sendAsRelayIdentity(
       // The path is fixed before the send, so a retry of this txnId never switches sender.
       remember(paths, key, path);
       let eventId: string;
+      const landed = original?.json?.unsigned?.redacted_because;
+      if (input.eventType === REDACTION && isRecord(landed) && landed.sender === sender && typeof landed.event_id === 'string') {
+        // This redaction already landed (an earlier attempt's answer was lost): never redact twice.
+        const result: MatrixRelayIdentitySendResult = { eventId: landed.event_id, sender, via: path };
+        remember(results, key, result);
+        return result;
+      }
       try {
-        eventId = await deliver(asToken, input, checked.target, path === 'relay-identity' ? ra : undefined);
+        eventId = await deliver(asToken, input, checked.target, path === 'relay-identity' ? ra : undefined, localpart);
       } catch (error) {
         if (path !== 'relay-identity' || !(error instanceof MatrixRelayIdentityError) || error.kind !== 'forbidden') throw error;
         // The identity lost its level or membership since it was cached: ensure again, then resend as it.
@@ -567,7 +681,7 @@ export function sendAsRelayIdentity(
           asToken, input.roomId, ra, localpart, input.eventType, options, checked.limit, undefined,
         );
         if (state === 'full') throw error;
-        eventId = await deliver(asToken, input, checked.target, ra);
+        eventId = await deliver(asToken, input, checked.target, ra, localpart);
       }
       const result: MatrixRelayIdentitySendResult = { eventId, sender, via: path };
       remember(results, key, result);

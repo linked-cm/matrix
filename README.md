@@ -388,12 +388,21 @@ dispatch: async (event) => {
 - `isRelayIdentityMxid(mxid, serverName): boolean`: the exact shape on that server.
 - `sendAsRelayIdentity(input, config, options?)` returns
   `{ eventId, sender, via: 'relay-identity' | 'bot-room-full' | 'bot-original' }`.
-  On a person's first post in a room it registers the relay identity, sets its
+  On a person's first post in a room it registers the relay identity (an
+  existing account is checked for devices, which are signed out), sets its
   display name (cosmetic; a failure is logged), adds it to the room's power
   levels at the send level by read-modify-write of the current levels (never
   rebuilt: room v12 refuses levels that list the creator; one write per room at
   a time in this process), has the bot invite it and joins it, then sends as it.
   Later posts make one call.
+- After its levels write it reads back what the write replaced
+  (`unsigned.prev_content`). A levels write that landed in between, from
+  another process or a moderator, is put back with the entry added, or put
+  back alone when it mutes or locks out the relay identity (up to three
+  writes, then `refused`).
+- An entry at or below `users_default` is a mute and is never raised; an entry
+  above it but below the send level (the send level rose) is raised. A kicked
+  relay identity is invited again on its next post; ban it to keep it out.
 - Edits (`m.replace`) and redactions (`eventType: 'm.room.redaction'`,
   `content.redacts`) go as the original's sender: this person's relay identity,
   or the bot for older bot-sent history (`bot-original`). Any other original,
@@ -402,12 +411,15 @@ dispatch: async (event) => {
 - Every event but a redaction must carry the author stamp
   (`options.actorContentField`, default `cm.linked.actor`); a stamp that is a
   main MXID on this server must be this person's.
-- Idempotent per `txnId` within the process: a retry reuses the path chosen
-  first and the same transaction id, so a lost answer never sends twice or as a
-  different sender.
+- Idempotent per `txnId`: a retry reuses the sender chosen first (remembered
+  for the process's last 10,000 sends) and the same transaction id, so the
+  homeserver keeps one event. The bot's transaction ids are scoped to the
+  author, so two people's bot-sent posts never collapse into one. A redaction
+  reads its target first and returns one by the same sender that already
+  landed.
 - `MatrixRelayIdentityError` (`kind`, `step`, `status`, `errcode`): `invalid`,
   `not-configured`, `unreachable`, `refused`, `forbidden` (banned, muted by an
-  explicit lower level, a locked room, or a send level at or above
+  entry at or below `users_default`, a locked room, or a send level at or above
   `state_default`), `room-full` (an edit or retry that must stay with the relay
   identity), `not-own-event`. Nothing is sent unless every step before the send
   succeeded; a forbidden relay identity is never replaced by the bot.
@@ -442,18 +454,23 @@ Limits:
 - Membership is state, which the homeserver does not filter: a person still
   holds the relay identity's join and display name in shared rooms.
 - About 600 posters per room. A power-levels event must stay under 65,535 bytes
-  including the previous content; past `relayIdentityUsersLimitBytes` (default
-  30000 bytes of `users`) a new post goes from the bot, stamped
+  including the previous content. Past `relayIdentityUsersLimitBytes` (default
+  30000 bytes of `users`), or when the new and previous levels content together
+  would come within 4 KB of that limit, a new post goes from the bot, stamped
   (`bot-room-full`, with a warning), and is hidden on the client only
   (`hideIgnoredActors`).
 - Older bot-sent history stays hidden on the client only.
 - Continuwuity 26.7.1 still delivers a redaction event an ignored relay
   identity sent. It carries no content and names an event the person never
   received; it does not count as unread.
-- Idempotency, ordering and caches are per process. After a restart a retry of
-  a post whose answer was lost may go by another path; run the relay from one
-  process. Redactions are not deduplicated by Continuwuity, so a retried
-  redaction may land twice (same effect).
+- Idempotency, ordering and caches are per process. A retry of a post whose
+  answer was lost, after a restart or more than 10,000 sends later, may go by
+  another path (relay identity, then the bot) and land twice; run the relay
+  from one process. A levels write that lands between the package's write and
+  its read-back of it is not seen.
+- `sendLevel` is checked against `state_default` only, not per-type state
+  levels in `events`. The package never sends state as a relay identity, and
+  nothing else can act as one.
 - Continuwuity lets the appservice act as an unregistered namespaced user; the
   package always registers first and checks the id shape.
 - In `keyed` mode only the server knows relay identities, so a person's own

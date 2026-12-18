@@ -36,6 +36,8 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
   const rooms = new Map<string, FakeRoom>();
   const displayNames = new Map<string, string>();
   const ignored = new Map<string, Set<string>>();
+  const stateEvents = new Map<string, Record<string, unknown>>();
+  const devices = new Map<string, string[]>();
   const requests: { method: string; path: string; user: string | null; body: any }[] = [];
   const interceptors: ((req: { method: string; path: string; user: string | null; body: any }) => Response | void)[] = [];
   let fault: { at: number; kind: Fault } | undefined;
@@ -86,9 +88,14 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
       const mxid = `@${body.username}:${SERVER}`;
       if (registered.has(mxid)) return json(400, { errcode: 'M_USER_IN_USE' });
       registered.add(mxid);
-      return body.inhibit_login === true
-        ? json(200, { user_id: mxid })
-        : json(200, { user_id: mxid, access_token: `token-${body.username}`, device_id: 'DEV' });
+      if (body.inhibit_login === true) return json(200, { user_id: mxid });
+      devices.set(mxid, ['DEV']);
+      return json(200, { user_id: mxid, access_token: `token-${body.username}`, device_id: 'DEV' });
+    }
+    if (method === 'GET' && path === '/devices') return json(200, { devices: (devices.get(actor) ?? []).map((device_id) => ({ device_id })) });
+    if (method === 'POST' && path === '/logout/all') {
+      devices.delete(actor);
+      return json(200, {});
     }
     if ((m = path.match(/^\/profile\/([^/]+)\/displayname$/)) && method === 'PUT') {
       if (actor !== m[1]) return json(403, { errcode: 'M_FORBIDDEN' });
@@ -108,8 +115,10 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
           return json(403, { errcode: 'M_FORBIDDEN', error: 'creator in users' });
         }
         if (bytes(body) + bytes(room.levels) + 500 > 65535) return json(413, { errcode: 'M_TOO_LARGE' });
+        const event_id = `$pl${++counter}`;
+        stateEvents.set(event_id, { event_id, sender: actor, type: 'm.room.power_levels', state_key: '', content: structuredClone(body), unsigned: { prev_content: structuredClone(room.levels) } });
         room.levels = structuredClone(body);
-        return json(200, { event_id: `$pl${++counter}` });
+        return json(200, { event_id });
       }
       if ((r = rest.match(/^state\/m\.room\.member\/(.+)$/)) && method === 'GET') {
         const membership = room.members.get(r[1]!);
@@ -128,7 +137,7 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
         return json(200, { room_id: m[1] });
       }
       if ((r = rest.match(/^event\/(.+)$/)) && method === 'GET') {
-        const event = room.events.find((e) => e.event_id === r![1]);
+        const event = room.events.find((e) => e.event_id === r![1]) ?? stateEvents.get(r[1]!);
         return event ? json(200, structuredClone(event)) : json(404, { errcode: 'M_NOT_FOUND' });
       }
       if ((r = rest.match(/^send\/([^/]+)\/([^/]+)$/)) && method === 'PUT') {
@@ -152,7 +161,10 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
         }
         const event_id = `$r${++counter}`;
         room.events.push({ event_id, sender: actor, type: 'm.room.redaction', content: body, redacts: r[1] });
-        if (target) target.content = {};
+        if (target) {
+          target.content = {};
+          (target as any).unsigned = { redacted_because: { event_id, sender: actor, type: 'm.room.redaction' } };
+        }
         return json(200, { event_id });
       }
     }
@@ -165,6 +177,7 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
     registered,
     rooms,
     displayNames,
+    devices,
     /** A moderated room the bot created (room v12: the bot is not in `users`). */
     room(roomId: string, levels: Record<string, any> = {}) {
       const room: FakeRoom = {
