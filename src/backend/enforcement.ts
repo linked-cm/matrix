@@ -1,4 +1,5 @@
 import { isRelayIdentityMxid } from '../mxid.js';
+import { isRecord } from './bridge.js';
 import type {
   MatrixSessionRequest,
   MatrixSessionResponse,
@@ -106,8 +107,6 @@ const parsedBody = (body: unknown): unknown => {
   }
 };
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 const identityKeys = [
   'webId',

@@ -115,7 +115,7 @@ describe('mayJoin: the host is asked before every invite and join', () => {
   });
 });
 
-describe('F1 race: a person removed while their relay identity is cached ready', () => {
+describe('a person removed while their relay identity is cached ready', () => {
   it('a 403 with the relay identity still joined (its level was dropped) still asks before resending', async () => {
     const { room } = setup();
     let member = true;

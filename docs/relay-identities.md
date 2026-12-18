@@ -56,15 +56,10 @@ On a person's first post in a room, `sendAsRelayIdentity`:
    non-fatal for main ids, where a mirror hiccup must not block a login.
 2. reads its membership. A ban is `forbidden`. Unless it is joined, the host's
    `mayJoin` is asked, once.
-3. gives it the send level by read-modify-write of the current power levels.
-   Levels are never rebuilt (room v12 refuses a levels event that lists the
-   creator), one write per room at a time in this process. A Matrix state
-   write cannot be conditional, so each write is read back through
-   `unsigned.prev_content`. A write from elsewhere that landed in between, such
-   as a moderator's mute, is merged key by key into the room's state, and the
-   entry is added only if that state still allows one. After three writes the
-   package gives up (`refused`), writing the merged state back without its own
-   change.
+3. gives it the send level by read-modify-write of the current power levels,
+   never rebuilt (room v12 refuses levels that list the creator), one write
+   per room at a time in this process. A write from elsewhere that landed in
+   between is merged back, key by key (see Limits).
 4. has the bot invite it and joins it by masquerade, then sends as it.
 
 Later posts make one call. If one is refused (403), the cached state is
@@ -85,15 +80,10 @@ The author stamp must name the caller: their WebID or their main id.
 
 ## Retries
 
-The sender is fixed before the send and remembered per `txnId`, so a retry
-never switches between the relay identity and the bot. Continuwuity deduplicates masqueraded send txnIds per sender, even
-concurrent ones, so a retried send lands once. The bot's txnIds are scoped to
-the author. Redactions are not deduplicated by the homeserver. A redaction
-therefore reads its target first and returns a redaction by the same sender
-that already landed, and concurrent calls with one txnId share one attempt.
-
-Every homeserver request times out after `homeserverTimeoutMs` (default
-10 s), as `unreachable`, so one hung request cannot hold a room's queue.
+A retry with the same `txnId` keeps the sender chosen first, and the homeserver
+deduplicates masqueraded sends per sender, so it lands once. Redactions are not
+deduplicated, so a redaction first checks whether its target is already
+redacted. Every request times out after `homeserverTimeoutMs` (default 10 s).
 
 ## Leaving a room
 
@@ -128,8 +118,11 @@ given `relayIdentityServer` (`createMatrixMessaging`, `useMatrixTransport`,
   unread.
 - Caches, ordering and retry memory are per process; run the relay from one
   process. After a restart, or 10,000 sends later, a retry of a post whose
-  answer was lost may go by the other sender and land twice. A levels write
-  that lands between the package's write and its read-back is not seen.
+  answer was lost may go by the other sender and land twice.
+- Levels written by others are merged back only from what the package's own
+  writes replaced (`prev_content`). A write landing after its read-back is
+  never at risk; one landing during a burst of more than three writes is
+  logged.
 - In `keyed` mode only the server knows relay identities, so a person's own
   client-side `ignoreAuthor` names the main id only.
 - `relayIdentityServer` is safe only while the appservice namespace `@p_.*` is

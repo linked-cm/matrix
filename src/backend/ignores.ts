@@ -63,11 +63,11 @@ const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
 const sameKeys = (a: Record<string, unknown>, b: Record<string, unknown>) =>
   sameSet(new Set(Object.keys(a)), new Set(Object.keys(b)));
 
-const homeserver = homeserverCaller<string>(
+const homeserver = homeserverCaller(
   'Matrix ignore failed',
-  (kind, message, details) => new MatrixIgnoreError(kind as MatrixIgnoreErrorKind, message, details),
+  (kind, message, details: { status?: number; errcode?: string; cause?: unknown; step: string }) => new MatrixIgnoreError(kind as MatrixIgnoreErrorKind, message, details),
 );
-const refused = (what: string, result?: HsResult) => homeserver.refused(what, result) as MatrixIgnoreError;
+const refused = (what: string, result?: HsResult) => homeserver.refused(what, result);
 
 /** One call as the person (or as the appservice when `asUser` is false). */
 const call = (what: string, method: 'GET' | 'PUT', path: string, target: Target, asUser = true, body?: unknown) =>

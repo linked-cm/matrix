@@ -11,6 +11,7 @@
 import {
   bridgeTarget,
   DEFAULT_WEBID_ACCOUNT_DATA,
+  homeserverCaller,
   homeserverTimeout,
   hs,
   HS_URL,
@@ -78,6 +79,8 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
    * its main id replaced. Unlike `recordIdentity` it is fatal: a relay
    * identity the host cannot resolve would be an unknown member in its rooms
    * (and lose the host's membership and age rules), so nothing is sent.
+   * Called once per relay identity per process, possibly again after a
+   * restart or a concurrent first post: it must be idempotent.
    */
   recordRelayIdentity?: (webId: string, relayMxid: string) => Promise<unknown>;
   /** Milliseconds before a homeserver request counts as unreachable. Default 10000. */
@@ -274,6 +277,11 @@ export class MatrixRevocationError extends MatrixBridgeError<MatrixRevocationErr
 const revocationTarget = (webId: string, config: MatrixBridgeConfig) =>
   bridgeTarget(webId, config, (message) => new MatrixRevocationError('not-configured', message));
 
+const revocation = homeserverCaller(
+  'Matrix revocation failed',
+  (kind, message, details: { status?: number; errcode?: string; cause?: unknown; step: string }) => new MatrixRevocationError(kind as MatrixRevocationErrorKind, message, details),
+);
+
 /** One appservice call asserted as `mxid`; any failure becomes a typed error. */
 async function revokeCall(
   path: string,
@@ -282,23 +290,12 @@ async function revokeCall(
   method: 'POST' | 'DELETE',
   timeoutMs?: number,
 ): Promise<void> {
-  let result: Awaited<ReturnType<typeof hs>>;
-  try {
-    result = await hs(path, {}, asToken, `?user_id=${encodeURIComponent(mxid)}`, method, timeoutMs);
-  } catch (cause) {
-    throw new MatrixRevocationError('unreachable', 'Matrix revocation failed: homeserver unreachable', { cause });
-  }
+  const step = method === 'DELETE' ? 'device' : 'logout';
+  const result = await revocation.call(step, method, path, { token: asToken, timeoutMs }, mxid, {});
   if (result.ok) return;
   const errcode = typeof result.json?.errcode === 'string' ? result.json.errcode : undefined;
-  const kind =
-    result.status === 404 || errcode === 'M_NOT_FOUND' || errcode === 'M_UNKNOWN_DEVICE'
-      ? 'not-found'
-      : 'refused';
-  throw new MatrixRevocationError(
-    kind,
-    `Matrix revocation failed: ${errcode ?? result.status} ${result.json?.error ?? ''}`.trim(),
-    { status: result.status, errcode },
-  );
+  const notFound = result.status === 404 || errcode === 'M_NOT_FOUND' || errcode === 'M_UNKNOWN_DEVICE';
+  throw revocation.refused(step, result, notFound ? 'not-found' : 'refused');
 }
 
 /**

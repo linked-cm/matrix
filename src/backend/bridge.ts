@@ -115,11 +115,11 @@ type ErrorDetails<S extends string> = { status?: number; errcode?: string; cause
  * `call` and `refused` for one module, with its own typed error: a network
  * failure or timeout is `unreachable`, a homeserver error `refused`.
  */
-export function homeserverCaller<S extends string>(
+export function homeserverCaller<S extends string, E extends Error>(
   prefix: string,
-  makeError: (kind: 'unreachable' | 'refused' | (string & {}), message: string, details: ErrorDetails<S>) => Error,
+  makeError: (kind: 'unreachable' | 'refused' | (string & {}), message: string, details: ErrorDetails<S>) => E,
 ) {
-  const refused = (step: S, result?: Pick<HsResult, 'status' | 'json'>, kind: string = 'refused'): Error => {
+  const refused = (step: S, result?: Pick<HsResult, 'status' | 'json'>, kind: string = 'refused'): E => {
     const errcode = typeof result?.json?.errcode === 'string' ? result.json.errcode : undefined;
     const detail = result ? `: ${errcode ?? result.status} ${typeof result.json?.error === 'string' ? result.json.error : ''}` : '';
     return makeError(kind, `${prefix} (${step})${detail}`.trim(), { status: result?.status, errcode, step });

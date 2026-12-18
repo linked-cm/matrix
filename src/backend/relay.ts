@@ -5,7 +5,7 @@
  * homeserver hide those events from people who ignore them.
  * See docs/relay-identities.md.
  */
-import { canonicalWebId, isRelayIdentityMxid } from '../mxid.js';
+import { canonicalWebId } from '../mxid.js';
 import {
   DEFAULT_WEBID_ACCOUNT_DATA,
   homeserverCaller,
@@ -121,6 +121,8 @@ const MAX_EVENT_BYTES = 65_535;
 const EVENT_ENVELOPE_BYTES = 4_096;
 /** Rewrites onto a levels write that landed in between before giving up. */
 const MAX_LEVEL_WRITES = 3;
+/** As `createMatrixEnforcedSendHandler`'s default `maxContentBytes`. */
+const MAX_CONTENT_BYTES = 64 * 1024;
 const MAX_REMEMBERED = 10_000;
 const POWER_LEVELS = 'm.room.power_levels';
 const REDACTION = 'm.room.redaction';
@@ -142,13 +144,14 @@ const invalid = (message: string, cause?: unknown) =>
 const forbidden = (message: string, step: MatrixRelayIdentityStep, cause?: unknown) =>
   new MatrixRelayIdentityError('forbidden', `Matrix relay identity: ${message}`, { step, cause });
 
-const homeserver = homeserverCaller<MatrixRelayIdentityStep>(
+const homeserver = homeserverCaller(
   'Matrix relay identity failed',
-  (kind, message, details) => new MatrixRelayIdentityError(kind as MatrixRelayIdentityErrorKind, message, details),
+  (kind, message, details: { status?: number; errcode?: string; cause?: unknown; step: MatrixRelayIdentityStep }) =>
+    new MatrixRelayIdentityError(kind as MatrixRelayIdentityErrorKind, message, details),
 );
 const call = homeserver.call;
 const refused = (step: MatrixRelayIdentityStep, result: Pick<HsResult, 'status' | 'json'>, kind?: MatrixRelayIdentityErrorKind) =>
-  homeserver.refused(step, result, kind) as MatrixRelayIdentityError;
+  homeserver.refused(step, result, kind);
 
 /** JSON with object keys sorted, for comparing two contents. */
 function canonical(value: unknown): string {
@@ -159,7 +162,7 @@ function canonical(value: unknown): string {
       .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
       .join(',')}}`;
   }
-  return JSON.stringify(value) ?? 'null';
+  return value === undefined ? 'undefined' : JSON.stringify(value);
 }
 
 // ── process-local state ─────────────────────────────────────────────────────
@@ -218,8 +221,8 @@ function parseLevels(json: unknown, result: { status: number; json: any }): Leve
 /**
  * What to do with the levels: `done` without a write, or `write` then return
  * `result` (or throw `error`) once the write is known not to have replaced
- * anyone else's. `replacing` means our last write did replace one, and the
- * plan now runs on that one: it must write, to put it back.
+ * anyone else's. A plan called with `replacing` runs on a state our last
+ * write replaced, so it must write, to put that state back.
  */
 type LevelPlan<T> = { done: T } | { write: Record<string, unknown>; result: T; error?: unknown };
 
@@ -305,9 +308,16 @@ function levelNeed(levels: Levels, ra: string, eventType: string, sendLevel: num
   if (current >= required) return { kind: 'ready' };
   if (listed && current <= levels.usersDefault) throw forbidden('it is muted in this room', 'levels-read');
   if (Math.max(current, level) < required) throw forbidden(`the room is locked for ${eventType}`, 'levels-read');
-  if (level >= levels.stateDefault) {
-    throw forbidden(`send level ${level} is at or above state_default ${levels.stateDefault}`, 'levels-read');
-  }
+  // Never a level that could change state, power levels, or other people's membership and events.
+  const or = (value: unknown, fallback: number) => (isLevel(value) ? value : fallback); // the spec's defaults
+  const ceiling = Math.min(
+    levels.stateDefault,
+    or(levels.events[POWER_LEVELS], levels.stateDefault),
+    or(levels.content.redact, 50),
+    or(levels.content.kick, 50),
+    or(levels.content.ban, 50),
+  );
+  if (level >= ceiling) throw forbidden(`send level ${level} is at or above a moderation level (${ceiling})`, 'levels-read');
   const users = { ...levels.users, [ra]: level };
   const content = { ...levels.content, users };
   if (bytes(users) > USERS_LIMIT_BYTES || bytes(content) + bytes(levels.content) + EVENT_ENVELOPE_BYTES > MAX_EVENT_BYTES) {
@@ -506,6 +516,7 @@ function validate(input: MatrixRelayIdentitySend, options: MatrixRelayIdentityOp
   const { eventType, content, txnId, displayName } = input;
   if (typeof eventType !== 'string' || !eventType.trim() || eventType.length > 255) throw invalid('eventType is required');
   if (!isRecord(content)) throw invalid('content must be an object');
+  if (bytes(content) > MAX_CONTENT_BYTES) throw invalid(`content is over ${MAX_CONTENT_BYTES} bytes`);
   if (typeof txnId !== 'string' || !txnId || txnId.length > 255) throw invalid('txnId is required');
   if (displayName !== undefined && typeof displayName !== 'string') throw invalid('displayName must be a string');
   if (!isRecord(options) || typeof options.mayJoin !== 'function') throw invalid('options.mayJoin is required');
@@ -547,11 +558,11 @@ export async function sendAsRelayIdentity(
     timeoutMs: config.homeserverTimeoutMs,
   };
   const ra = await relayMxidFor(checked.webId, config);
+  const ctx: RelayContext = { hsTarget, config, options, webId: checked.webId, roomId: input.roomId, ra };
   // The stamp names the author, and the relay identity is always the caller's: they must agree.
-  if (checked.stampId && !sameWebId(checked.stampId, checked.webId) && checked.stampId !== (await matrixMxidFor(checked.webId, config))) {
+  if (checked.stampId && !(await stampedByCaller(ctx, input.content))) {
     throw invalid("the author stamp names someone other than this person's WebID or main id");
   }
-  const ctx: RelayContext = { hsTarget, config, options, webId: checked.webId, roomId: input.roomId, ra };
   const key = `${config.serverName}\n${input.roomId}\n${ra}\n${input.txnId}`;
   if (input.eventType !== REDACTION) return send(ctx, input, checked.target, key);
   const running = redactions.get(key);
@@ -584,6 +595,13 @@ async function send(
       });
     }
     if (!original.ok) throw refused('original', original);
+    // Already redacted by this relay identity or the bot (an earlier attempt, before a restart):
+    // its content is gone, so ownership can no longer be read; the event is deleted either way.
+    const landed = original.json?.unsigned?.redacted_because;
+    if (input.eventType === REDACTION && isRecord(landed) && typeof landed.event_id === 'string') {
+      if (landed.sender === ctx.ra) return { eventId: landed.event_id, sender: ctx.ra, via: 'relay-identity' };
+      if (landed.sender === (await botMxid(ctx.hsTarget))) return { eventId: landed.event_id, sender: landed.sender as string, via: 'bot-original' };
+    }
     const sender = original.json?.sender;
     if (!path) {
       if (sender === ctx.ra) path = 'relay-identity';
@@ -615,10 +633,6 @@ async function send(
   // Fixed before the send, so a retry of this txnId never switches sender.
   remember(paths, key, path);
   const redacts = input.eventType === REDACTION ? target : undefined;
-  const landed = original?.json?.unsigned?.redacted_because;
-  if (redacts !== undefined && isRecord(landed) && landed.sender === sender && typeof landed.event_id === 'string') {
-    return { eventId: landed.event_id, sender, via: path }; // landed on an earlier attempt
-  }
   try {
     return { eventId: await deliver(ctx, input, redacts, asRelay), sender, via: path };
   } catch (error) {
