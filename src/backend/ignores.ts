@@ -5,7 +5,7 @@
  * Whose lists name whom is host policy.
  */
 import { canonicalWebId } from '../mxid.js';
-import { bridgeTarget, hs, MatrixBridgeError } from './bridge.js';
+import { bridgeTarget, hs, isRecord, MatrixBridgeError, serialized as inQueue } from './bridge.js';
 import type { MatrixBridgeConfig } from './identity.js';
 import { matrixMxidFor, relayMxidFor } from './mxid.js';
 
@@ -48,8 +48,6 @@ interface Target {
   recordType: string;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const has = (list: Record<string, unknown>, mxid: string) =>
   Object.prototype.hasOwnProperty.call(list, mxid);
 const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
@@ -242,19 +240,7 @@ async function applyChange(
 // calls from one process, or serialize them itself.
 const queues = new Map<string, Promise<unknown>>();
 
-function serialized<T>(key: string, task: () => Promise<T>): Promise<T> {
-  const previous = queues.get(key) ?? Promise.resolve();
-  const run = previous.then(task, task);
-  const tail = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  queues.set(key, tail);
-  void tail.then(() => {
-    if (queues.get(key) === tail) queues.delete(key);
-  });
-  return run;
-}
+const serialized = <T>(key: string, task: () => Promise<T>): Promise<T> => inQueue(queues, key, task);
 
 const queueKey = (canonical: string, config: MatrixBridgeConfig) =>
   `${config.serverName}\n${config.idDerivation ?? 'public'}\n${canonical}`;
@@ -276,12 +262,7 @@ function otherWebId(webId: unknown): string {
 }
 
 async function targetFor(webId: string, config: MatrixBridgeConfig): Promise<Target> {
-  const { asToken, mxid } = await bridgeTarget(
-    webId,
-    config,
-    (message) => new MatrixIgnoreError('not-configured', message),
-    (message) => new MatrixIgnoreError('refused', message),
-  );
+  const { asToken, mxid } = await bridgeTarget(webId, config, (message) => new MatrixIgnoreError('not-configured', message));
   return { asToken, mxid, recordType: config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA };
 }
 

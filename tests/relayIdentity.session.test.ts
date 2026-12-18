@@ -1,17 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-// The main derivation can never produce a relay identity (tests/relayIdentity.mxid.test.ts).
-// These guard tests force it to, to prove the session and revoke paths refuse one anyway.
-const forced = vi.hoisted(() => ({ relay: false }));
-vi.mock('../src/backend/mxid.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/backend/mxid.js')>();
-  return {
-    ...actual,
-    matrixLocalpartFor: async (webId: string, config: any) =>
-      forced.relay ? actual.relayLocalpartFor(webId, config) : actual.matrixLocalpartFor(webId, config),
-  };
-});
-
 import {
   createMatrixSessionHandler,
   ensureMatrixSession,
@@ -21,9 +8,14 @@ import {
   setMatrixIgnore,
 } from '../src/backend/index.js';
 
-const config = { serverName: 'chat.example.org', registrationPath: 'tests/nonexistent-registration-relay-session.yaml' };
-const ALICE = 'https://alice.example.org/profile/card#me';
-const BOB = 'https://bob.example.org/profile/card#me';
+// Session, revoke and ignore paths take WebIDs and derive main ids only, which
+// can never be relay identities (tests/relayIdentity.mxid.test.ts), so they
+// cannot act on one. The session route also refuses one an injected bridge returns.
+
+const SERVER = 'chat.example.org';
+const config = { serverName: SERVER, registrationPath: 'tests/nonexistent-registration-relay-session.yaml' };
+const webIds = Array.from({ length: 40 }, (_, i) => `https://p${i}.example.org/profile/card#me`);
+const RELAY_SHAPE = /@p_r_[a-z2-7]{26}:/;
 
 let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => {
@@ -33,7 +25,6 @@ beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock);
 });
 afterEach(() => {
-  forced.relay = false;
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
@@ -45,37 +36,29 @@ function response() {
   return res;
 }
 
+const touched = () =>
+  fetchMock.mock.calls.map(([url, init]) => decodeURIComponent(String(url)) + ' ' + String((init as RequestInit)?.body ?? ''));
+
 describe('relay identities are never sessions, revocations or ignore-list accounts', () => {
-  it('control: the main id mints, revokes and ignores', async () => {
-    await expect(ensureMatrixSession(ALICE, config)).resolves.toMatchObject({ mxid: expect.stringMatching(/^@p_[a-z2-7]{26}:/) });
-    await expect(revokeMatrixSessions(ALICE, config)).resolves.toBeTruthy();
-    expect(fetchMock).toHaveBeenCalled();
-  });
-
-  it('ensureMatrixSession refuses before any homeserver call', async () => {
-    forced.relay = true;
-    await expect(ensureMatrixSession(ALICE, config)).rejects.toThrow(/relay identity/);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it('revokeMatrixSessions and revokeMatrixDevice refuse with a typed error', async () => {
-    forced.relay = true;
-    await expect(revokeMatrixSessions(ALICE, config)).rejects.toMatchObject({ name: 'MatrixRevocationError', kind: 'refused' });
-    await expect(revokeMatrixDevice(ALICE, config, 'D')).rejects.toMatchObject({ name: 'MatrixRevocationError', kind: 'refused' });
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it('setMatrixIgnore and reconcileMatrixIgnores refuse with a typed error', async () => {
-    forced.relay = true;
-    await expect(setMatrixIgnore(ALICE, BOB, true, config)).rejects.toMatchObject({ name: 'MatrixIgnoreError', kind: 'refused' });
-    await expect(reconcileMatrixIgnores(ALICE, [BOB], config)).rejects.toMatchObject({ name: 'MatrixIgnoreError', kind: 'refused' });
-    expect(fetchMock).not.toHaveBeenCalled();
+  it('minting, revoking and ignoring touch main ids only', async () => {
+    for (const webId of webIds) {
+      await ensureMatrixSession(webId, config);
+      await revokeMatrixSessions(webId, config);
+      await revokeMatrixDevice(webId, config, 'D');
+      await setMatrixIgnore(webId, webIds[0] === webId ? webIds[1]! : webIds[0]!, true, config).catch(() => undefined);
+      await reconcileMatrixIgnores(webId, [], config).catch(() => undefined);
+    }
+    const calls = touched();
+    expect(calls.length).toBeGreaterThan(webIds.length * 3);
+    expect(calls.filter((c) => RELAY_SHAPE.test(c))).toEqual([]);
+    // Control: the main ids do appear, so the check would see a relay identity.
+    expect(calls.some((c) => /@p_[a-z2-7]{26}:chat\.example\.org/.test(c))).toBe(true);
   });
 
   it('the session route refuses a relay identity from an injected bridge, and passes a main id', async () => {
     const relayed = createMatrixSessionHandler({
-      resolveWebId: () => ALICE,
-      ensureSession: async () => ({ webId: ALICE, mxid: '@p_r_abcdefghijklmnopqrstuvwxyz:chat.example.org', accessToken: 'x', deviceId: 'D', homeserverUrl: 'h' }),
+      resolveWebId: () => webIds[0],
+      ensureSession: async () => ({ webId: webIds[0]!, mxid: '@p_r_abcdefghijklmnopqrstuvwxyz:chat.example.org', accessToken: 'x', deviceId: 'D', homeserverUrl: 'h' }),
     });
     const res = response();
     await relayed({ body: {} } as any, res);
@@ -83,8 +66,8 @@ describe('relay identities are never sessions, revocations or ignore-list accoun
     expect(JSON.stringify(res.body)).not.toContain('"x"');
 
     const main = createMatrixSessionHandler({
-      resolveWebId: () => ALICE,
-      ensureSession: async () => ({ webId: ALICE, mxid: '@p_abcdefghijklmnopqrstuvwxyz:chat.example.org', accessToken: 'x', deviceId: 'D', homeserverUrl: 'h' }),
+      resolveWebId: () => webIds[0],
+      ensureSession: async () => ({ webId: webIds[0]!, mxid: '@p_abcdefghijklmnopqrstuvwxyz:chat.example.org', accessToken: 'x', deviceId: 'D', homeserverUrl: 'h' }),
     });
     const ok = response();
     await main({ body: {} } as any, ok);

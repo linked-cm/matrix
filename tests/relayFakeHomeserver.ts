@@ -38,6 +38,7 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
   const ignored = new Map<string, Set<string>>();
   const stateEvents = new Map<string, Record<string, unknown>>();
   const devices = new Map<string, string[]>();
+  const accountData = new Map<string, unknown>();
   const requests: { method: string; path: string; user: string | null; body: any }[] = [];
   const interceptors: ((req: { method: string; path: string; user: string | null; body: any }) => Response | void)[] = [];
   let fault: { at: number; kind: Fault } | undefined;
@@ -91,6 +92,11 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
       if (body.inhibit_login === true) return json(200, { user_id: mxid });
       devices.set(mxid, ['DEV']);
       return json(200, { user_id: mxid, access_token: `token-${body.username}`, device_id: 'DEV' });
+    }
+    if ((m = path.match(/^\/user\/([^/]+)\/account_data\/([^/]+)$/)) && method === 'PUT') {
+      if (actor !== m[1]) return json(403, { errcode: 'M_FORBIDDEN' });
+      accountData.set(`${m[1]}\n${m[2]}`, structuredClone(body));
+      return json(200, {});
     }
     if (method === 'GET' && path === '/devices') return json(200, { devices: (devices.get(actor) ?? []).map((device_id) => ({ device_id })) });
     if (method === 'POST' && path === '/logout/all') {
@@ -184,6 +190,8 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
     rooms,
     displayNames,
     devices,
+    /** Account data `type` of `mxid`. */
+    accountData: (mxid: string, type: string) => accountData.get(`${mxid}\n${type}`),
     /** A moderated room the bot created (room v12: the bot is not in `users`). */
     room(roomId: string, levels: Record<string, any> = {}) {
       const room: FakeRoom = {

@@ -38,6 +38,7 @@ let config: MatrixBridgeConfig;
 let A = '';
 let RA = '';
 const id = (localpart: string) => `@${localpart}:${server}`;
+const allow = { mayJoin: async () => true };
 
 // Sync needs a device on Continuwuity, so the two viewers sign in for the check and sign out after it.
 const viewerTokens = new Map<string, string>();
@@ -145,9 +146,12 @@ describe.skipIf(!LIVE)('relay identities on the local homeserver', () => {
         txnId: `zz-live-${Date.now()}`,
         displayName: 'ZZ poster',
       },
-      config,
+      config, allow
     );
     expect(result).toMatchObject({ sender: RA, via: 'relay-identity' });
+
+    // The host can map the relay identity back to its WebID.
+    expect((await call('GET', `/user/${encodeURIComponent(RA)}/account_data/cm.linked.webid`, undefined, RA)).json).toEqual({ webId: POSTER });
 
     // The levels were extended, not rebuilt: the bot is still unlisted, the relay identity is at 50.
     const levels = await call('GET', `${roomPath()}/state/m.room.power_levels/`);
@@ -171,7 +175,7 @@ describe.skipIf(!LIVE)('relay identities on the local homeserver', () => {
     const send = () =>
       sendAsRelayIdentity(
         { webId: POSTER, roomId, eventType: 'm.room.message', content: { msgtype: 'm.text', body: 'relay live: once', [ACTOR]: { id: A } }, txnId },
-        config,
+        config, allow
       );
     const first = await send();
     resetRelayIdentityCachesForTests();
@@ -193,12 +197,12 @@ describe.skipIf(!LIVE)('relay identities on the local homeserver', () => {
         },
         txnId: `zz-live-edit-${Date.now()}`,
       },
-      config,
+      config, allow
     );
     expect(edited).toMatchObject({ sender: RA, via: 'relay-identity' });
     const redacted = await sendAsRelayIdentity(
       { webId: POSTER, roomId, eventType: 'm.room.redaction', content: { redacts: first.eventId }, txnId: `zz-live-redact-${Date.now()}` },
-      config,
+      config, allow
     );
     expect(redacted).toMatchObject({ sender: RA, via: 'relay-identity' });
     const later = await sync(id(IGNORER), mark.next);

@@ -29,6 +29,7 @@ beforeEach(async () => {
     relayMxidFor(BOB, config),
   ]);
 });
+const allow = { mayJoin: async () => true };
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -55,7 +56,7 @@ const isJoin = (r: { method: string; path: string }) => r.method === 'POST' && r
 const isLevelsPut = (r: { method: string; path: string }) => r.method === 'PUT' && r.path.includes('m.room.power_levels');
 
 describe('mayJoin: the host is asked before every invite and join', () => {
-  it('control: allowed, the post goes out; the last ask comes immediately before the invite', async () => {
+  it('control: allowed, the post goes out; asked once, after the membership read and before any change', async () => {
     const { hs, room } = setup();
     const asked: { context: MatrixRelayIdentityJoinContext; at: number }[] = [];
     const mayJoin = async (context: MatrixRelayIdentityJoinContext) => {
@@ -63,11 +64,10 @@ describe('mayJoin: the host is asked before every invite and join', () => {
       return true;
     };
     expect((await sendAsRelayIdentity(post('x', 't1'), config, { mayJoin })).via).toBe('relay-identity');
-    expect(asked.map((a) => a.context)).toEqual([
-      { webId: ALICE, roomId: ROOM, relayMxid: RA },
-      { webId: ALICE, roomId: ROOM, relayMxid: RA },
-    ]);
-    expect(hs.requests.findIndex(isInvite)).toBe(asked.at(-1)!.at);
+    expect(asked.map((a) => a.context)).toEqual([{ webId: ALICE, roomId: ROOM, relayMxid: RA }]);
+    const before = hs.requests.slice(0, asked[0]!.at);
+    expect(before.at(-1)!.path).toContain('/state/m.room.member/');
+    expect(before.some(isLevelsPut) || before.some(isInvite) || before.some(isJoin)).toBe(false);
     expect(room.events.map((e) => e.sender)).toEqual([RA]);
   });
 
@@ -86,18 +86,6 @@ describe('mayJoin: the host is asked before every invite and join', () => {
       expect(room.events).toEqual([]);
     });
   }
-
-  it('refused only at the second ask (the person was removed during the levels write): still nothing invited or sent', async () => {
-    const { hs, room } = setup();
-    let asks = 0;
-    await expect(sendAsRelayIdentity(post('x', 't1'), config, { mayJoin: async () => ++asks === 1 })).rejects.toMatchObject({
-      kind: 'forbidden',
-      step: 'invite',
-    });
-    expect(asks).toBe(2);
-    expect(hs.requests.some(isInvite)).toBe(false);
-    expect(room.events).toEqual([]);
-  });
 
   it('not asked when no invite or join happens (already joined)', async () => {
     const { room } = setup();
@@ -124,6 +112,20 @@ describe('mayJoin: the host is asked before every invite and join', () => {
 });
 
 describe('F1 race: a person removed while their relay identity is cached ready', () => {
+  it('a 403 with the relay identity still joined (its level was dropped) still asks before resending', async () => {
+    const { room } = setup();
+    let member = true;
+    const mayJoin = vi.fn(async () => member);
+    await sendAsRelayIdentity(post('before', 't1'), config, { mayJoin });
+    room.levels.users = {};
+    member = false;
+    mayJoin.mockClear();
+    await expect(sendAsRelayIdentity(post('after', 't2'), config, { mayJoin })).rejects.toMatchObject({ kind: 'forbidden', step: 'invite' });
+    expect(mayJoin).toHaveBeenCalledTimes(1);
+    expect(room.levels.users).toEqual({});
+    expect(room.events.map((e) => e.content.body)).toEqual(['before']);
+  });
+
   it('the 403 re-asks the host; refused, nothing is re-joined or resent', async () => {
     const { hs, room } = setup();
     let member = true;
@@ -166,15 +168,15 @@ describe('F1 race: a person removed while their relay identity is cached ready',
     room.members.set(RA, 'leave');
     mayJoin.mockClear();
     expect((await sendAsRelayIdentity(post('after', 't2'), config, { mayJoin })).sender).toBe(RA);
-    expect(mayJoin).toHaveBeenCalled();
+    expect(mayJoin).toHaveBeenCalledTimes(1); // once per join attempt, the 403 retry included
     expect(room.events.map((e) => e.content.body)).toEqual(['before', 'after']);
   });
 
-  it('control: without mayJoin the package re-joins as before (backward compatible)', async () => {
+  it('control: a host that allows it gets a kicked relay identity re-joined', async () => {
     const { room } = setup();
-    await sendAsRelayIdentity(post('before', 't1'), config);
+    await sendAsRelayIdentity(post('before', 't1'), config, allow);
     room.members.set(RA, 'leave');
-    expect((await sendAsRelayIdentity(post('after', 't2'), config)).sender).toBe(RA);
+    expect((await sendAsRelayIdentity(post('after', 't2'), config, allow)).sender).toBe(RA);
     expect(room.members.get(RA)).toBe('join');
   });
 });
@@ -182,8 +184,8 @@ describe('F1 race: a person removed while their relay identity is cached ready',
 describe('removeRelayIdentityFromRoom', () => {
   it('kicks a joined relay identity and drops only its entry, keeping every other field and entry', async () => {
     const { room } = setup();
-    await sendAsRelayIdentity(post('a', 't1'), config);
-    await sendAsRelayIdentity(post('b', 't2', BOB, B), config);
+    await sendAsRelayIdentity(post('a', 't1'), config, allow);
+    await sendAsRelayIdentity(post('b', 't2', BOB, B), config, allow);
     const before = structuredClone(room.levels);
     expect(await removeRelayIdentityFromRoom(ALICE, ROOM, config, { reason: 'left' })).toEqual({ relayMxid: RA, kicked: true, levelRemoved: true });
     expect(room.members.get(RA)).toBe('leave');
@@ -193,7 +195,7 @@ describe('removeRelayIdentityFromRoom', () => {
 
   it('is idempotent: again, and for someone never in the room, it is success and writes nothing', async () => {
     const { hs } = setup();
-    await sendAsRelayIdentity(post('a', 't1'), config);
+    await sendAsRelayIdentity(post('a', 't1'), config, allow);
     await removeRelayIdentityFromRoom(ALICE, ROOM, config);
     const writes = hs.requests.length;
     expect(await removeRelayIdentityFromRoom(ALICE, ROOM, config)).toEqual({ relayMxid: RA, kicked: false, levelRemoved: false });
@@ -214,7 +216,7 @@ describe('removeRelayIdentityFromRoom', () => {
 
   it('a kick that fails while still joined is refused; the retry completes', async () => {
     const { hs, room } = setup();
-    await sendAsRelayIdentity(post('a', 't1'), config);
+    await sendAsRelayIdentity(post('a', 't1'), config, allow);
     let once = true;
     hs.intercept(({ path }) => {
       if (once && path.endsWith('/kick')) {
@@ -229,7 +231,7 @@ describe('removeRelayIdentityFromRoom', () => {
 
   it('a kick refused because it left meanwhile is success', async () => {
     const { hs, room } = setup();
-    await sendAsRelayIdentity(post('a', 't1'), config);
+    await sendAsRelayIdentity(post('a', 't1'), config, allow);
     hs.intercept(({ path }) => {
       if (path.endsWith('/kick')) {
         room.members.set(RA, 'leave');
@@ -241,8 +243,8 @@ describe('removeRelayIdentityFromRoom', () => {
 
   it('a levels write landing in between is put back, without the entry (control: one write otherwise)', async () => {
     const { hs, room } = setup();
-    await sendAsRelayIdentity(post('a', 't1'), config);
-    await sendAsRelayIdentity(post('b', 't2', BOB, B), config);
+    await sendAsRelayIdentity(post('a', 't1'), config, allow);
+    await sendAsRelayIdentity(post('b', 't2', BOB, B), config, allow);
     const putsBefore = hs.requests.filter(isLevelsPut).length;
     let once = true;
     hs.intercept(({ method, path }) => {
@@ -257,7 +259,7 @@ describe('removeRelayIdentityFromRoom', () => {
 
     resetRelayIdentityCachesForTests();
     const clean = setup();
-    await sendAsRelayIdentity(post('a', 't1'), config);
+    await sendAsRelayIdentity(post('a', 't1'), config, allow);
     const cleanBefore = clean.hs.requests.filter(isLevelsPut).length;
     await removeRelayIdentityFromRoom(ALICE, ROOM, config);
     expect(clean.hs.requests.filter(isLevelsPut).length - cleanBefore).toBe(1);
@@ -265,7 +267,7 @@ describe('removeRelayIdentityFromRoom', () => {
 
   it('after removal the cached ready state is gone: a post asks mayJoin, and refused, stays out', async () => {
     const { hs, room } = setup();
-    await sendAsRelayIdentity(post('a', 't1'), config);
+    await sendAsRelayIdentity(post('a', 't1'), config, allow);
     await removeRelayIdentityFromRoom(ALICE, ROOM, config);
     const invites = hs.requests.filter(isInvite).length;
     await expect(sendAsRelayIdentity(post('b', 't2'), config, { mayJoin: async () => false })).rejects.toMatchObject({ kind: 'forbidden' });

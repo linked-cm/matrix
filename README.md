@@ -342,33 +342,26 @@ Limits:
 
 ## Relay identities
 
-In a relay-locked room every visible event is sent by the relay bot, so a
-person's `m.ignored_user_list` cannot name the people they blocked, and their
-events still reach the person and count as unread. Relay identities fix that on
-the homeserver. Every part is opt-in; without it nothing changes.
+In a relay-locked room the bot sends every visible event, so ignore lists cannot
+hide a blocked person's messages there. With relay identities the relay sends as
+the author's server-only second account (`@p_r_…`, `relayMxidFor`), which ignore
+lists name when the bridge config has `relayIdentities: true`. The homeserver
+then drops those events from sync, history and unread counts. Everything is
+opt-in.
 
-Each person gets a second Matrix account, their relay identity,
-`@p_r_<26 base32>:<server>`. Its digest is the same derivation as the main id
-(`public` or `keyed`, same key) over `relay:` + the canonical WebID, so the two
-can never coincide and the relay identity sits inside the appservice's
-exclusive `@p_.*` namespace. It is registered with `inhibit_login` (no device,
-no token) and is only ever used by the server, through appservice masquerade.
+- `sendAsRelayIdentity(input, config, { mayJoin, sendLevel?, actorContentField? })`
+  returns `{ eventId, sender, via }`. `mayJoin` is required: the package asks
+  the host before it ever invites or re-joins a relay identity.
+- `removeRelayIdentityFromRoom(webId, roomId, config, { reason? })`: call it
+  when a person leaves a room or is removed.
+- `relayIdentityServer` on `createMatrixMessaging`, `useMatrixTransport` and
+  `matrixEventActorOf` trusts the author stamp from a relay identity.
+- `isRelayIdentityMxid(mxid, serverName)` is also in the main entry.
 
 ```ts
-// server-only
-import {
-  isRelayIdentityMxid, // also exported from '@linked.cm/matrix'
-  MatrixRelayIdentityError,
-  relayMxidFor,
-  sendAsRelayIdentity,
-  type MatrixBridgeConfig,
-} from '@linked.cm/matrix/backend';
-
-const config: MatrixBridgeConfig = { ...bridgeConfig, relayIdentities: true };
-
 // In createMatrixEnforcedSendHandler's dispatch (the event already carries the stamp):
 dispatch: async (event) => {
-  const { eventId, via } = await sendAsRelayIdentity(
+  const { eventId } = await sendAsRelayIdentity(
     {
       webId: event.callerId,
       roomId: event.roomId,
@@ -377,128 +370,16 @@ dispatch: async (event) => {
       txnId: event.transactionId ?? crypto.randomUUID(),
       displayName: event.actor.name,
     },
-    config,
-    {
-      sendLevel: 50, // optional; defaults to the room's events_default
-      // Required for hosts with membership or safeguarding rules: asked before
-      // the relay identity is ever invited or joined.
-      mayJoin: ({ webId, roomId }) => host.mayPostIn(webId, roomId),
-    },
+    { ...bridgeConfig, relayIdentities: true },
+    { mayJoin: ({ webId, roomId }) => host.mayPostIn(webId, roomId) },
   );
   return { eventId };
 },
-
-// When the person leaves a room or is removed from it:
-await removeRelayIdentityFromRoom(webId, roomId, config, { reason: 'left' });
 ```
 
-- `relayMxidFor(webId, config): Promise<string>`: the person's relay identity.
-- `isRelayIdentityMxid(mxid, serverName): boolean`: the exact shape on that server.
-- `mayJoin({ webId, roomId, relayMxid }) => boolean | Promise<boolean>` (option
-  of `sendAsRelayIdentity`): the host's membership check. It is asked before
-  the levels write and again immediately before the invite and join on a first
-  post, and after a send refused (403) on a relay identity that was ready,
-  before anything is re-joined or resent. Anything but `true`, or a throw, is
-  `forbidden` at step `invite`: nothing is invited, joined or sent. Without
-  it the package invites the relay identity whenever it needs to (a kicked
-  one comes back on the next post), so a host whose rooms have membership,
-  age or safeguarding rules must pass it.
-- `removeRelayIdentityFromRoom(webId, roomId, config, { reason? })` returns
-  `{ relayMxid, kicked, levelRemoved }`. Call it when the person leaves a room
-  or is removed. It kicks the relay identity if it is joined or invited (a ban
-  stays), then drops its power-levels entry by read-modify-write with the same
-  per-room serialization and read-back as the add. Idempotent: not in the room
-  and no entry is success. It waits for a send that is joining the same relay
-  identity in that room.
-- `sendAsRelayIdentity(input, config, options?)` returns
-  `{ eventId, sender, via: 'relay-identity' | 'bot-room-full' | 'bot-original' }`.
-  On a person's first post in a room it registers the relay identity (an
-  existing account is checked for devices, which are signed out), sets its
-  display name (cosmetic; a failure is logged), adds it to the room's power
-  levels at the send level by read-modify-write of the current levels (never
-  rebuilt: room v12 refuses levels that list the creator; one write per room at
-  a time in this process), has the bot invite it and joins it, then sends as it.
-  Later posts make one call.
-- After its levels write it reads back what the write replaced
-  (`unsigned.prev_content`). A levels write that landed in between, from
-  another process or a moderator, is put back with the entry added, or put
-  back alone when it mutes or locks out the relay identity (up to three
-  writes, then `refused`).
-- An entry at or below `users_default` is a mute and is never raised; an entry
-  above it but below the send level (the send level rose) is raised. Without
-  `mayJoin`, a kicked relay identity is invited again on its next post.
-- Edits (`m.replace`) and redactions (`eventType: 'm.room.redaction'`,
-  `content.redacts`) go as the original's sender: this person's relay identity,
-  or the bot for older bot-sent history (`bot-original`). Any other original,
-  or a missing one, is `not-own-event`. Who may edit or redact what stays the
-  host's check (`resolveEventActor`).
-- Every event but a redaction must carry the author stamp
-  (`options.actorContentField`, default `cm.linked.actor`); a stamp that is a
-  main MXID on this server must be this person's.
-- Idempotent per `txnId`: a retry reuses the sender chosen first (remembered
-  for the process's last 10,000 sends) and the same transaction id, so the
-  homeserver keeps one event. The bot's transaction ids are scoped to the
-  author, so two people's bot-sent posts never collapse into one. A redaction
-  reads its target first and returns one by the same sender that already
-  landed.
-- `MatrixRelayIdentityError` (`kind`, `step`, `status`, `errcode`): `invalid`,
-  `not-configured`, `unreachable`, `refused`, `forbidden` (banned, muted by an
-  entry at or below `users_default`, a locked room, or a send level at or above
-  `state_default`), `room-full` (an edit or retry that must stay with the relay
-  identity), `not-own-event`. Nothing is sent unless every step before the send
-  succeeded; a forbidden relay identity is never replaced by the bot.
-
-With `relayIdentities: true` on the bridge config, `setMatrixIgnore`,
-`reconcileMatrixIgnores` and the mint path (`ignoredWebIdsFor`) name each
-counterpart's main id and relay identity, with every guarantee of
-[Ignores](#ignores). Unblocking always lifts both, so turning the option off
-and reconciling leaves no relay identity behind. Continuwuity 26.7.1 then
-leaves the relay identity's events out of sync, initial sync and `/messages`
-(retroactively) and out of `notification_count`.
-
-Authorship: an event a relay identity sent is its stamped author's, as a bot
-event is. Pass the server so the stamp is trusted:
-
-```ts
-matrixEventActorOf(event, { relayUserIds: [bot], relayIdentityServer: 'chat.example.org' });
-createMatrixMessaging(session, chat, { relayIdentityServer: 'chat.example.org' });
-useMatrixTransport({ ...opts, relayIdentityServer: 'chat.example.org' });
-```
-
-A stamp from any other sender, or from a relay-identity look-alike on another
-server, is not trusted.
-
-The session and revoke paths (`ensureMatrixSession`, `createMatrixSessionHandler`,
-`revokeMatrixDevice`, `revokeMatrixSessions`) and the ignore paths never act on
-a relay identity, and the session route refuses one returned by an injected
-bridge.
-
-Limits:
-
-- Membership is state, which the homeserver does not filter: a person still
-  holds the relay identity's join and display name in shared rooms.
-- About 600 posters per room. A power-levels event must stay under 65,535 bytes
-  including the previous content. Past `relayIdentityUsersLimitBytes` (default
-  30000 bytes of `users`), or when the new and previous levels content together
-  would come within 4 KB of that limit, a new post goes from the bot, stamped
-  (`bot-room-full`, with a warning), and is hidden on the client only
-  (`hideIgnoredActors`).
-- Older bot-sent history stays hidden on the client only.
-- Continuwuity 26.7.1 still delivers a redaction event an ignored relay
-  identity sent. It carries no content and names an event the person never
-  received; it does not count as unread.
-- Idempotency, ordering and caches are per process. A retry of a post whose
-  answer was lost, after a restart or more than 10,000 sends later, may go by
-  another path (relay identity, then the bot) and land twice; run the relay
-  from one process. A levels write that lands between the package's write and
-  its read-back of it is not seen.
-- `sendLevel` is checked against `state_default` only, not per-type state
-  levels in `events`. The package never sends state as a relay identity, and
-  nothing else can act as one.
-- Continuwuity lets the appservice act as an unregistered namespaced user; the
-  package always registers first and checks the id shape.
-- In `keyed` mode only the server knows relay identities, so a person's own
-  client-side `ignoreAuthor` names the main id only.
+How it works, retries, and limits (about 600 posters per room; membership state
+is not filtered; older bot-sent history stays client-hidden):
+[docs/relay-identities.md](docs/relay-identities.md).
 
 ## Non-bypassable controls
 

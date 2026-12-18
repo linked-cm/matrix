@@ -9,14 +9,14 @@
  * user-scoped access token.
  */
 import {
-  assertNotRelayIdentity,
   bridgeTarget,
-  DEFAULT_REGISTRATION_PATH,
+  DEFAULT_WEBID_ACCOUNT_DATA,
   hs,
   HS_URL,
   MatrixBridgeError,
   matrixAsToken,
   matrixHsToken,
+  requireAsToken,
 } from './bridge.js';
 import { reconcileMatrixIgnoresForMint } from './ignores.js';
 import { matrixLocalpartFor, type MatrixIdDerivationConfig } from './mxid.js';
@@ -70,17 +70,8 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
    * sent as them. Unset: ignore lists name main ids only, exactly as before.
    */
   relayIdentities?: boolean;
-  /**
-   * `sendAsRelayIdentity`: the most bytes the room's power-levels `users`
-   * map may take, serialized, after a relay identity is added. Past it the
-   * post falls back to the relay bot. Default 30000 (Continuwuity refuses
-   * events over 65535 bytes, and a power-levels update carries the previous
-   * content too).
-   */
-  relayIdentityUsersLimitBytes?: number;
 }
 
-const DEFAULT_WEBID_ACCOUNT_DATA = 'cm.linked.webid';
 
 /** What BROWSERS should dial: the public domain when fronted by Caddy
  *  (staging/prod), else the loopback that local dev genuinely exposes. */
@@ -113,17 +104,10 @@ export async function ensureMatrixSession(
   config: MatrixBridgeConfig,
   displayName?: string,
 ): Promise<MatrixIdentity> {
-  const registrationPath = config.registrationPath ?? DEFAULT_REGISTRATION_PATH;
-  const asToken = matrixAsToken(registrationPath);
-  if (!asToken) {
-    throw new Error(
-      `Matrix bridge is not configured (no as_token in env or ${registrationPath}) — run the bootstrap script.`,
-    );
-  }
+  const asToken = requireAsToken(config, (message) => new Error(message));
   // Configured derivation: `keyed` mode throws here, before any homeserver
   // call, when the key is missing or short.
   const localpart = await matrixLocalpartFor(webId, config);
-  assertNotRelayIdentity(localpart, (message) => new Error(message));
   const mxid = `@${localpart}:${config.serverName}`;
   if (revoking.has(mxid)) {
     throw new Error('Matrix session refused: this person\'s sessions are being revoked.');
@@ -267,12 +251,7 @@ export class MatrixRevocationError extends MatrixBridgeError<MatrixRevocationErr
 }
 
 const revocationTarget = (webId: string, config: MatrixBridgeConfig) =>
-  bridgeTarget(
-    webId,
-    config,
-    (message) => new MatrixRevocationError('not-configured', message),
-    (message) => new MatrixRevocationError('refused', message),
-  );
+  bridgeTarget(webId, config, (message) => new MatrixRevocationError('not-configured', message));
 
 /** One appservice call asserted as `mxid`; any failure becomes a typed error. */
 async function revokeCall(

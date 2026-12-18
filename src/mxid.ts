@@ -121,20 +121,7 @@ export async function keyedLocalpartForWebId(
   webId: string,
   key: Uint8Array,
 ): Promise<string> {
-  if (!(key instanceof Uint8Array) || key.byteLength < MIN_ID_KEY_BYTES) {
-    throw new Error(
-      `keyed Matrix id derivation needs a key of at least ${MIN_ID_KEY_BYTES} bytes`,
-    );
-  }
-  const data = new TextEncoder().encode(canonicalWebId(webId));
-  const cryptoKey = await globalThis.crypto.subtle.importKey(
-    'raw',
-    new Uint8Array(key), // a copy backed by a plain ArrayBuffer
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  return localpartOf(await globalThis.crypto.subtle.sign('HMAC', cryptoKey, data));
+  return localpartOf(await hmac(key, new TextEncoder().encode(canonicalWebId(webId))));
 }
 
 /**
@@ -174,30 +161,29 @@ export async function keyedRelayLocalpartForWebId(
   return relayLocalpartOf(await hmac(key, relayInput(webId)));
 }
 
-const serverPattern = (serverName: string) => serverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-/**
- * True for a relay identity MXID on `serverName`: `@p_r_<26 base32>:<serverName>`.
- * Only the appservice can create or act as such an account (exclusive
- * namespace, never signed in), so a client may trust the author stamp on an
- * event it sent, exactly as on an event the relay bot sent.
- */
-export function isRelayIdentityMxid(mxid: unknown, serverName: string): boolean {
-  if (typeof mxid !== 'string' || typeof serverName !== 'string' || !serverName) return false;
-  return new RegExp(
-    `^@${RELAY_LOCALPART_PREFIX}[a-z2-7]{${LOCALPART_HASH_CHARS}}:${serverPattern(serverName)}$`,
-  ).test(mxid);
-}
+const RELAY_LOCALPART = new RegExp(`^${RELAY_LOCALPART_PREFIX}[a-z2-7]{${LOCALPART_HASH_CHARS}}$`);
 
 /** True for a relay identity localpart (`p_r_<26 base32>`), on any server. */
 export function isRelayIdentityLocalpart(localpart: unknown): boolean {
-  return (
-    typeof localpart === 'string' &&
-    new RegExp(`^${RELAY_LOCALPART_PREFIX}[a-z2-7]{${LOCALPART_HASH_CHARS}}$`).test(localpart)
-  );
+  return typeof localpart === 'string' && RELAY_LOCALPART.test(localpart);
 }
 
-/** True for MXIDs inside the appservice's exclusive subject namespace. */
+/**
+ * True for a relay identity MXID on `serverName`. Only the appservice can act
+ * as one (exclusive namespace, never signed in), so its author stamp is as
+ * trustworthy as the bot's.
+ */
+export function isRelayIdentityMxid(mxid: unknown, serverName: string): boolean {
+  if (typeof mxid !== 'string' || typeof serverName !== 'string' || !serverName) return false;
+  const suffix = `:${serverName}`;
+  if (!mxid.startsWith('@') || !mxid.endsWith(suffix)) return false;
+  return isRelayIdentityLocalpart(mxid.slice(1, -suffix.length));
+}
+
+/**
+ * True for a person's main MXID (`@p_<26 base32>:<server>`). Main ids only:
+ * a relay identity (`@p_r_…`) is not one; use `isRelayIdentityMxid`.
+ */
 export function isSubjectMxid(mxid: string, serverName: string): boolean {
   return new RegExp(
     `^@${LOCALPART_PREFIX}[a-z2-7]{${LOCALPART_HASH_CHARS}}:${serverName.replace(/\./g, '\\.')}$`,

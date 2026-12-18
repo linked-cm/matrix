@@ -182,9 +182,10 @@ function parseEvent(
 /**
  * The event an outbound event acts on, when it changes someone's existing
  * event: the target of a redaction or of an `m.replace` edit. `null` means a
- * redaction that names no target. Reactions and replies are not changes.
+ * change that names no target. Reactions and replies are not changes.
+ * @internal Shared with the relay; not part of the package entry.
  */
-function changedEventOf(
+export function changedEventOf(
   event: Pick<MatrixOutboundEvent, 'eventType' | 'content'>
 ): string | null | undefined {
   if (event.eventType === 'm.room.redaction') {
