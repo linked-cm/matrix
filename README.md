@@ -447,6 +447,9 @@ Limits:
   (`bot-room-full`, with a warning), and is hidden on the client only
   (`hideIgnoredActors`).
 - Older bot-sent history stays hidden on the client only.
+- Continuwuity 26.7.1 still delivers a redaction event an ignored relay
+  identity sent. It carries no content and names an event the person never
+  received; it does not count as unread.
 - Idempotency, ordering and caches are per process. After a restart a retry of
   a post whose answer was lost may go by another path; run the relay from one
   process. Redactions are not deduplicated by Continuwuity, so a retried
