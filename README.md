@@ -305,6 +305,75 @@ Continuwuity answers success when a puppet has no sessions. Other homeservers
 may refuse an appservice user that was never registered (`refused`, with
 `errcode`).
 
+## Mutual ignores
+
+`setMatrixMutualIgnore(a, b, on, config)` makes two people stop seeing each
+other's events in every room they share. It takes WebIDs, derives their MXIDs
+with the bridge's configured derivation, and, acting as each person through the
+appservice, adds each one to the other's `m.ignored_user_list` (`on: true`) or
+removes those entries (`on: false`).
+
+```ts
+// server-only — same config as ensureMatrixSession, plus ignoredWebIdsFor
+import {
+  setMatrixMutualIgnore,
+  type MatrixBridgeConfig,
+} from '@linked.cm/matrix/backend';
+
+const config: MatrixBridgeConfig = {
+  ...bridgeConfig,
+  // Everyone the person is in a mutual ignore with, in either direction.
+  ignoredWebIdsFor: (webId) => blockedEitherWay(webId),
+};
+
+await setMatrixMutualIgnore(blockerWebId, blockedWebId, true, config); // block
+await setMatrixMutualIgnore(blockerWebId, blockedWebId, false, config); // unblock
+```
+
+Guarantees:
+
+- **A person's own ignores stay.** The entries the package writes are recorded
+  in a separate account-data event (`managedIgnoresAccountDataType`, default
+  `cm.linked.managed_ignores`), because clients rewrite `m.ignored_user_list`
+  whole. Removal touches only recorded entries. An ignore the person already
+  had is never taken over, and other content in their list is kept.
+- **Idempotent.** Repeating a call changes nothing and writes nothing.
+- **Serialized per person** within one process, so concurrent changes for one
+  person never lose an entry. A failure halfway never leaves a package entry
+  that looks like the person's own; a retry completes it.
+- **No account yet:** that side is skipped (`status: 'no-account'`). With
+  `ignoredWebIdsFor` on the bridge config, every `ensureMatrixSession`
+  reconciles the person's list before returning the session; if that fails, the
+  session is refused and the new device removed. Without it, call
+  `reconcileMatrixIgnores(webId, ignoredWebIds, config)` after provisioning.
+- Failures throw `MatrixIgnoreError` (`not-configured`, `unreachable`,
+  `refused`). Both sides are attempted before the first failure is thrown.
+
+What the homeserver does (checked against Continuwuity 26.7.1, the `infra/`
+homeserver): an ignored person's events are left out of live sync, initial
+sync, `/messages` history (including events sent before the ignore),
+`/context` and `/event`; their typing notices are dropped and their invites
+are not delivered. State events (membership, topic) still arrive, as the
+Matrix spec requires. Lifting the ignore restores everything, history included.
+
+Limits:
+
+- **Relay-locked rooms.** The homeserver filters by transport sender, and there
+  the relay sends every visible event. Set `hideIgnoredActors: true` on
+  `createMatrixMessaging` or `useMatrixTransport` so the transport also hides
+  events whose relay-stamped author is ignored. That filter runs in the client:
+  a modified client still receives those events.
+- **Not a secrecy control.** The list is the person's own account data. Their
+  own client can read it, so a determined person can see the entry, and can
+  remove it until the next reconcile.
+- **Unread counts** the server computes still count relayed events from an
+  ignored person.
+- Messages already delivered stay in a client's memory until it re-filters
+  (`hideIgnoredActors` does this when the list changes) or re-syncs.
+- A client writing `m.ignored_user_list` at the same moment as the server can
+  overwrite the change (Matrix has no compare-and-set on account data). The
+  next reconcile repairs it.
+
 ## Non-bypassable controls
 
 A client-side `beforeSend` callback is useful UX, but it is not enforcement: a

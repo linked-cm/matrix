@@ -70,6 +70,14 @@ export interface MatrixMessagingOptions {
   /** Verified host-session headers for the enforced send route. */
   enforcementHeaders?: MatrixSessionHeaders;
   enforcementCredentials?: RequestCredentials;
+  /**
+   * Also hide events whose relay-stamped author is in the viewer's
+   * `m.ignored_user_list`. The homeserver filters ignored users by transport
+   * sender only, and in a relay-locked room every visible event is sent by the
+   * relay, so without this an ignored person's relayed messages, reactions,
+   * edits and poll votes still show. Off by default.
+   */
+  hideIgnoredActors?: boolean;
 }
 
 export interface FetchMatrixSessionOptions {
@@ -142,8 +150,11 @@ function snapshotRoom(
   room: any,
   myMxid: string,
   config: MatrixNamespaceConfig,
-  bots: Set<string>
+  bots: Set<string>,
+  ignored?: ReadonlySet<string>
 ): RoomSnapshot {
+  const isIgnored = (sender: string) =>
+    Boolean(ignored?.size) && sender !== myMxid && ignored!.has(sender);
   const state = room.currentState;
   const get = (type: string, key = '') => state?.getStateEvents?.(type, key);
   const marker = get(config.roomMarkerType)?.getContent?.();
@@ -153,7 +164,7 @@ function snapshotRoom(
     ?.getStateKey?.();
   const power = get('m.room.power_levels')?.getContent?.();
   const liveEvents = room.getLiveTimeline?.()?.getEvents?.() ?? [];
-  const events: TimelineItem[] = liveEvents.map((ev: any): TimelineItem => {
+  const mapped: TimelineItem[] = liveEvents.map((ev: any): TimelineItem => {
     const transportSender = ev.getSender?.() ?? '';
     // The event's OWN content, never the SDK's replacement: matrix-js-sdk
     // applies an m.replace whenever the transport senders match, which in a
@@ -181,6 +192,7 @@ function snapshotRoom(
       content,
     };
   });
+  const events = mapped.filter((item) => !isIgnored(item.sender));
   // When the homeserver bundles a latest m.replace whose own event fell outside
   // the live timeline window, include it as a TimelineItem so `toMessages` can
   // still apply own-edits while rejecting foreign ones by resolved actor.
@@ -211,6 +223,7 @@ function snapshotRoom(
       bots
     );
     seenIds.add(bundled.event_id);
+    if (isIgnored(sender)) continue;
     events.push({
       id: bundled.event_id,
       sender,
@@ -230,7 +243,7 @@ function snapshotRoom(
   // pure mapping filters the viewer/bots and resolves display names.
   const typingNames = typingNamesOf(
     (room.getMembers?.() ?? [])
-      .filter((m: any) => m?.typing === true)
+      .filter((m: any) => m?.typing === true && !isIgnored(m.userId ?? ''))
       .map((m: any) => ({ userId: m.userId ?? '', name: m.name })),
     myMxid,
     bots
@@ -302,9 +315,14 @@ export async function createMatrixMessaging(
   const listeners = new Set<() => void>();
 
   const reproject = () => {
+    const ignored = options.hideIgnoredActors
+      ? new Set<string>(client.getIgnoredUsers?.() ?? [])
+      : undefined;
     const rooms: RoomSnapshot[] = client
       .getRooms()
-      .map((room: any) => snapshotRoom(room, session.mxid, config, bots));
+      .map((room: any) =>
+        snapshotRoom(room, session.mxid, config, bots, ignored)
+      );
     for (const room of rooms) {
       const serverEventIds = new Set(room.events.map((event) => event.id));
       const echoes = (localEchoesByThread.get(room.roomId) ?? []).filter(
@@ -343,6 +361,13 @@ export async function createMatrixMessaging(
   // recomputes getUnreadNotificationCount) must reproject like timeline ticks.
   client.on('RoomMember.typing' as any, reproject);
   client.on('Room.receipt' as any, reproject);
+  if (options.hideIgnoredActors) {
+    // A changed ignore list (from this or another device, or the server)
+    // re-filters what is already on screen.
+    client.on('accountData' as any, (event: any) => {
+      if (event?.getType?.() === 'm.ignored_user_list') reproject();
+    });
+  }
   await client.startClient({ initialSyncLimit: 30 });
 
   // Typing throttle + receipt guard state  — pure decisions, per-transport.
