@@ -342,44 +342,7 @@ Limits:
 
 ## Relay identities
 
-In a relay-locked room the bot sends every visible event, so ignore lists cannot
-hide a blocked person's messages there. With relay identities the relay sends as
-the author's server-only second account (`@p_r_…`, `relayMxidFor`), which ignore
-lists name when the bridge config has `relayIdentities: true`. The homeserver
-then drops those events from sync, history and unread counts. Everything is
-opt-in.
-
-- `sendAsRelayIdentity(input, config, { mayJoin, sendLevel?, actorContentField? })`
-  returns `{ eventId, sender, via }`. `mayJoin` is required: the package asks
-  the host before it ever invites or re-joins a relay identity.
-- `removeRelayIdentityFromRoom(webId, roomId, config, { reason? })`: call it
-  when a person leaves a room or is removed.
-- `relayIdentityServer` on `createMatrixMessaging`, `useMatrixTransport` and
-  `matrixEventActorOf` trusts the author stamp from a relay identity.
-- `isRelayIdentityMxid(mxid, serverName)` is also in the main entry.
-
-```ts
-// In createMatrixEnforcedSendHandler's dispatch (the event already carries the stamp):
-dispatch: async (event) => {
-  const { eventId } = await sendAsRelayIdentity(
-    {
-      webId: event.callerId,
-      roomId: event.roomId,
-      eventType: event.eventType,
-      content: event.content,
-      txnId: event.transactionId ?? crypto.randomUUID(),
-      displayName: event.actor.name,
-    },
-    { ...bridgeConfig, relayIdentities: true },
-    { mayJoin: ({ webId, roomId }) => host.mayPostIn(webId, roomId) },
-  );
-  return { eventId };
-},
-```
-
-How it works, retries, and limits (about 600 posters per room; membership state
-is not filtered; older bot-sent history stays client-hidden):
-[docs/relay-identities.md](docs/relay-identities.md).
+Opt-in: in relay-locked rooms, `sendAsRelayIdentity` (`/backend`) sends as the author's server-only `@p_r_…` account, so ignore lists (`relayIdentities: true` on the bridge config) hide those events on the homeserver, unread counts included. It needs a `mayJoin` host check and a `recordRelayIdentity` recorder; clients trust its author stamp with `relayIdentityServer`. See [docs/relay-identities.md](docs/relay-identities.md).
 
 ## Non-bypassable controls
 

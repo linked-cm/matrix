@@ -14,6 +14,7 @@ import {
 } from './identity.js';
 import type { MatrixEnforcementSession } from '../enforcement.js';
 import { isRelayIdentityLocalpart } from '../mxid.js';
+import { hs } from './bridge.js';
 import { assertMatrixIdDerivation } from './mxid.js';
 
 /** Enough of an incoming request for the session route. Only `body` is read. */
@@ -84,6 +85,8 @@ export interface MatrixSessionHandlerOptions {
   managedIgnoresAccountDataType?: MatrixBridgeConfig['managedIgnoresAccountDataType'];
   ignoredWebIdsFor?: MatrixBridgeConfig['ignoredWebIdsFor'];
   relayIdentities?: MatrixBridgeConfig['relayIdentities'];
+  recordRelayIdentity?: MatrixBridgeConfig['recordRelayIdentity'];
+  homeserverTimeoutMs?: MatrixBridgeConfig['homeserverTimeoutMs'];
   /**
    * Mandatory relay enforcement. The session is refused unless `assertActive`
    * confirms that the relay route and room-locking infrastructure are healthy.
@@ -137,6 +140,10 @@ function bridgeConfigOf(
     config.ignoredWebIdsFor = options.ignoredWebIdsFor;
   if (options.relayIdentities !== undefined)
     config.relayIdentities = options.relayIdentities;
+  if (options.recordRelayIdentity !== undefined)
+    config.recordRelayIdentity = options.recordRelayIdentity;
+  if (options.homeserverTimeoutMs !== undefined)
+    config.homeserverTimeoutMs = options.homeserverTimeoutMs;
   return config;
 }
 
@@ -205,6 +212,14 @@ export function createMatrixSessionHandler(
   }
   const config = injected ? undefined : bridgeConfigOf(options);
   if (!injected && !config) throw new Error(MISSING_BRIDGE);
+  if (
+    config?.relayIdentities === true &&
+    typeof config.recordRelayIdentity !== 'function'
+  ) {
+    throw new Error(
+      'createMatrixSessionHandler: relayIdentities needs recordRelayIdentity, so the host can resolve relay identities.'
+    );
+  }
   // Refuse to start in `keyed` mode without a valid key, whether or not
   // `ensureSession` is injected. An injected wrapper may close over a config
   // this handler never sees; the host validates that one with
@@ -263,11 +278,25 @@ export function createMatrixSessionHandler(
       }
       const displayName = await displayNameFor(req, options, body);
       const identity = await ensure(sessionWebId, displayName);
-      // A relay identity is never signed in, whatever an injected bridge returns.
+      // A relay identity is never signed in, whatever an injected bridge
+      // returns: end the login it minted before answering.
       if (
         typeof identity?.mxid === 'string' &&
         isRelayIdentityLocalpart(identity.mxid.slice(1).split(':')[0])
       ) {
+        const ended =
+          typeof identity.accessToken === 'string' &&
+          (
+            await hs('/logout', {}, identity.accessToken).catch(() => ({
+              ok: false,
+            }))
+          ).ok;
+        if (!ended) {
+          console.error(
+            '[matrix:session] a refused relay-identity login could not be ended:',
+            identity.mxid
+          );
+        }
         return res.status(502).json({ error: 'matrix-session-refused' });
       }
       if (!options.enforcement) return res.status(200).json(identity);

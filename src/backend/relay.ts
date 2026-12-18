@@ -8,7 +8,9 @@
 import { canonicalWebId, isRelayIdentityMxid } from '../mxid.js';
 import {
   DEFAULT_WEBID_ACCOUNT_DATA,
-  hs,
+  homeserverCaller,
+  type HsResult,
+  type HsTarget,
   isRecord,
   MatrixBridgeError,
   requireAsToken,
@@ -140,37 +142,13 @@ const invalid = (message: string, cause?: unknown) =>
 const forbidden = (message: string, step: MatrixRelayIdentityStep, cause?: unknown) =>
   new MatrixRelayIdentityError('forbidden', `Matrix relay identity: ${message}`, { step, cause });
 
-/** One homeserver call; a network failure is `unreachable`. */
-async function call(
-  step: MatrixRelayIdentityStep,
-  method: 'GET' | 'PUT' | 'POST',
-  path: string,
-  token: string,
-  asUser?: string,
-  body?: unknown,
-) {
-  try {
-    return await hs(path, body, token, asUser ? `?user_id=${enc(asUser)}` : '', method);
-  } catch (cause) {
-    throw new MatrixRelayIdentityError('unreachable', `Matrix relay identity failed (${step}): homeserver unreachable`, {
-      cause,
-      step,
-    });
-  }
-}
-
-function refused(
-  step: MatrixRelayIdentityStep,
-  result: { status: number; json: any },
-  kind: MatrixRelayIdentityErrorKind = 'refused',
-): MatrixRelayIdentityError {
-  const errcode = typeof result.json?.errcode === 'string' ? result.json.errcode : undefined;
-  return new MatrixRelayIdentityError(
-    kind,
-    `Matrix relay identity failed (${step}): ${errcode ?? result.status} ${typeof result.json?.error === 'string' ? result.json.error : ''}`.trim(),
-    { status: result.status, errcode, step },
-  );
-}
+const homeserver = homeserverCaller<MatrixRelayIdentityStep>(
+  'Matrix relay identity failed',
+  (kind, message, details) => new MatrixRelayIdentityError(kind as MatrixRelayIdentityErrorKind, message, details),
+);
+const call = homeserver.call;
+const refused = (step: MatrixRelayIdentityStep, result: Pick<HsResult, 'status' | 'json'>, kind?: MatrixRelayIdentityErrorKind) =>
+  homeserver.refused(step, result, kind) as MatrixRelayIdentityError;
 
 /** JSON with object keys sorted, for comparing two contents. */
 function canonical(value: unknown): string {
@@ -196,29 +174,18 @@ const paths = new Map<string, Path>(); // per txn: the sender chosen before the 
 // Continuwuity deduplicates send txnIds per sender, not redactions: a redaction in flight is shared.
 const redactions = new Map<string, Promise<MatrixRelayIdentitySendResult>>();
 
-async function botMxid(asToken: string): Promise<string> {
-  const known = bots.get(asToken);
+async function botMxid(hsTarget: HsTarget): Promise<string> {
+  const known = bots.get(hsTarget.token);
   if (known) return known;
-  const result = await call('whoami', 'GET', '/account/whoami', asToken);
+  const result = await call('whoami', 'GET', '/account/whoami', hsTarget);
   const userId = result.json?.user_id;
   if (!result.ok || typeof userId !== 'string' || !userId.startsWith('@')) throw refused('whoami', result);
-  remember(bots, asToken, userId);
+  remember(bots, hsTarget.token, userId);
   return userId;
 }
 
-/** One ensure or removal per room and identity at a time; a later one waits for the running one. */
-async function exclusive<T>(key: string, task: () => Promise<T>): Promise<T> {
-  for (let running = exclusiveRuns.get(key); running; running = exclusiveRuns.get(key)) {
-    await running.catch(() => undefined);
-  }
-  const run = task();
-  exclusiveRuns.set(key, run);
-  try {
-    return await run;
-  } finally {
-    if (exclusiveRuns.get(key) === run) exclusiveRuns.delete(key);
-  }
-}
+/** One ensure or removal per room and identity at a time, in call order. */
+const exclusive = <T>(key: string, task: () => Promise<T>): Promise<T> => serialized(exclusiveRuns, key, task);
 
 // ── power levels ────────────────────────────────────────────────────────────
 
@@ -256,43 +223,63 @@ function parseLevels(json: unknown, result: { status: number; json: any }): Leve
  */
 type LevelPlan<T> = { done: T } | { write: Record<string, unknown>; result: T; error?: unknown };
 
+/** `target` with the change from `from` to `to` applied, key by key, nested records included. */
+function applyChange(target: Record<string, unknown>, from: Record<string, unknown>, to: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...target };
+  for (const key of new Set([...Object.keys(from), ...Object.keys(to)])) {
+    if (canonical(from[key]) === canonical(to[key])) continue;
+    if (isRecord(from[key]) && isRecord(to[key]) && isRecord(out[key])) out[key] = applyChange(out[key], from[key], to[key]);
+    else if (own(to, key)) out[key] = to[key];
+    else delete out[key];
+  }
+  return out;
+}
+
 /**
  * Read-modify-write of a room's power levels, never rebuilt (room v12 refuses
  * a levels event that lists the creator), one write per room at a time in
- * this process. Each write is read back (`unsigned.prev_content`): a write
- * from elsewhere that landed in between, such as a moderator's mute, is put
- * back by planning again on it.
+ * this process. Others write levels too (moderators, other processes), and a
+ * Matrix state write cannot be conditional, so each write is read back
+ * (`unsigned.prev_content`). A write ours replaced is merged into the others'
+ * state, key by key, and the plan runs again on that state. Giving up writes
+ * that state back without our change.
  */
 function rewriteLevels<T>(
-  asToken: string,
+  hsTarget: HsTarget,
   roomId: string,
   plan: (levels: Levels, replacing: boolean) => LevelPlan<T>,
 ): Promise<T> {
   return serialized(levelQueues, roomId, async () => {
     const path = `/rooms/${enc(roomId)}/state/${POWER_LEVELS}/`;
-    const read = await call('levels-read', 'GET', path, asToken);
+    const read = await call('levels-read', 'GET', path, hsTarget);
     if (!read.ok) throw refused('levels-read', read);
-    let levels = parseLevels(read.json, read);
-    let expected: unknown = read.json;
+    let theirs = parseLevels(read.json, read); // everyone else's levels, as far as we know
+    let current: Record<string, unknown> = theirs.content; // what we believe the room holds now
+    let givingUp: MatrixRelayIdentityError | undefined;
     for (let attempt = 1; ; attempt++) {
-      const step = plan(levels, attempt > 1);
+      const step: LevelPlan<T> = givingUp ? { write: theirs.content, result: undefined as T, error: givingUp } : plan(theirs, attempt > 1);
       if ('done' in step) return step.done;
-      const write = await call('levels-write', 'PUT', path, asToken, undefined, step.write);
+      const write = await call('levels-write', 'PUT', path, hsTarget, undefined, step.write);
       const eventId = write.json?.event_id;
       if (!write.ok || typeof eventId !== 'string') throw refused('levels-write', write);
-      const written = await call('levels-write', 'GET', `/rooms/${enc(roomId)}/event/${enc(eventId)}`, asToken);
+      const written = await call('levels-write', 'GET', `/rooms/${enc(roomId)}/event/${enc(eventId)}`, hsTarget);
       if (!written.ok) throw refused('levels-write', written);
       const replaced = written.json?.unsigned?.prev_content;
       if (!isRecord(replaced)) {
         console.warn('[matrix:relay] the homeserver did not say which power levels a write replaced; not verified');
-      } else if (canonical(replaced) !== canonical(expected)) {
+      } else if (canonical(replaced) !== canonical(current)) {
+        // Someone wrote `replaced` over `current`, and ours replaced it: keep their change.
+        theirs = parseLevels(applyChange(theirs.content, current, replaced), written);
+        if (givingUp) {
+          console.error('[matrix:relay] power levels kept changing; these could not be written back:', JSON.stringify(theirs.content));
+          throw givingUp;
+        }
         if (attempt >= MAX_LEVEL_WRITES) {
-          throw new MatrixRelayIdentityError('refused', 'Matrix relay identity: the room power levels kept changing', {
+          givingUp = new MatrixRelayIdentityError('refused', 'Matrix relay identity: the room power levels kept changing', {
             step: 'levels-write',
           });
         }
-        levels = parseLevels(replaced, written);
-        expected = step.write;
+        current = step.write;
         continue;
       }
       if (step.error) throw step.error;
@@ -331,7 +318,7 @@ function levelNeed(levels: Levels, ra: string, eventType: string, sendLevel: num
 
 /** Give the relay identity its level; `full` when the levels have no room for it. */
 const ensureLevel = (ctx: RelayContext, eventType: string): Promise<'ready' | 'full'> =>
-  rewriteLevels(ctx.asToken, ctx.roomId, (levels, replacing): LevelPlan<'ready' | 'full'> => {
+  rewriteLevels(ctx.hsTarget, ctx.roomId, (levels, replacing): LevelPlan<'ready' | 'full'> => {
     if (!replacing) {
       const need = levelNeed(levels, ctx.ra, eventType, ctx.options.sendLevel);
       return need.kind === 'write' ? { write: need.content, result: 'ready' } : { done: need.kind };
@@ -346,8 +333,8 @@ const ensureLevel = (ctx: RelayContext, eventType: string): Promise<'ready' | 'f
   });
 
 /** Drop the relay identity's entry; `true` when there was one. */
-const dropLevel = (asToken: string, roomId: string, ra: string): Promise<boolean> =>
-  rewriteLevels(asToken, roomId, (levels, replacing): LevelPlan<boolean> => {
+const dropLevel = (hsTarget: HsTarget, roomId: string, ra: string): Promise<boolean> =>
+  rewriteLevels(hsTarget, roomId, (levels, replacing): LevelPlan<boolean> => {
     // A mute (at or below users_default) stays, so a later join cannot lift it.
     const muted = own(levels.users, ra) && isLevel(levels.users[ra]) && (levels.users[ra] as number) <= levels.usersDefault;
     if (!replacing && (!own(levels.users, ra) || muted)) return { done: false };
@@ -359,7 +346,7 @@ const dropLevel = (asToken: string, roomId: string, ra: string): Promise<boolean
 // ── the relay identity ──────────────────────────────────────────────────────
 
 interface RelayContext {
-  asToken: string;
+  hsTarget: HsTarget;
   config: MatrixBridgeConfig;
   options: MatrixRelayIdentityOptions;
   webId: string;
@@ -371,12 +358,12 @@ interface RelayContext {
  * Register without a login, make sure it holds none (a homeserver may ignore
  * `inhibit_login`, and an appservice login can be minted for any namespaced
  * user), and let the host map it back to the person: the WebID account data,
- * as on main accounts, and `config.recordIdentity`. Any failure: nothing sent.
+ * as on main accounts, and `config.recordRelayIdentity`. Any failure: nothing sent.
  */
 async function ensureRegistered(ctx: RelayContext): Promise<void> {
-  const { asToken, ra, config } = ctx;
+  const { hsTarget, ra, config } = ctx;
   if (registered.has(ra)) return;
-  const result = await call('register', 'POST', '/register', asToken, undefined, {
+  const result = await call('register', 'POST', '/register', hsTarget, undefined, {
     type: 'm.login.application_service',
     username: ra.slice(1, ra.indexOf(':')),
     inhibit_login: true,
@@ -386,23 +373,21 @@ async function ensureRegistered(ctx: RelayContext): Promise<void> {
     throw new MatrixRelayIdentityError('refused', 'Matrix relay identity: the homeserver registered a different id', { step: 'register' });
   }
   if (!result.ok || result.json?.access_token !== undefined) {
-    const devices = await call('register', 'GET', '/devices', asToken, ra);
+    const devices = await call('register', 'GET', '/devices', hsTarget, ra);
     if (!devices.ok || !isRecord(devices.json) || !Array.isArray(devices.json.devices)) throw refused('register', devices);
     if (devices.json.devices.length) {
-      const logout = await call('register', 'POST', '/logout/all', asToken, ra, {});
+      const logout = await call('register', 'POST', '/logout/all', hsTarget, ra, {});
       if (!logout.ok) throw refused('register', logout);
       console.warn('[matrix:relay] a relay identity had a login; it was signed out');
     }
   }
   const type = config.webIdAccountDataType ?? DEFAULT_WEBID_ACCOUNT_DATA;
-  const webIdData = await call('register', 'PUT', `/user/${enc(ra)}/account_data/${enc(type)}`, asToken, ra, { webId: ctx.webId });
+  const webIdData = await call('register', 'PUT', `/user/${enc(ra)}/account_data/${enc(type)}`, hsTarget, ra, { webId: ctx.webId });
   if (!webIdData.ok) throw refused('register', webIdData);
-  if (config.recordIdentity) {
-    try {
-      await config.recordIdentity(ctx.webId, ra);
-    } catch (cause) {
-      throw new MatrixRelayIdentityError('refused', 'Matrix relay identity: the host could not record it', { step: 'register', cause });
-    }
+  try {
+    await config.recordRelayIdentity!(ctx.webId, ra);
+  } catch (cause) {
+    throw new MatrixRelayIdentityError('refused', 'Matrix relay identity: the host could not record it', { step: 'register', cause });
   }
   remember(registered, ra, true);
 }
@@ -411,15 +396,15 @@ async function ensureRegistered(ctx: RelayContext): Promise<void> {
 async function ensureDisplayName(ctx: RelayContext, displayName: string | undefined): Promise<void> {
   const name = displayName?.trim();
   if (!name || displayNames.get(ctx.ra) === name) return;
-  const result = await call('profile', 'PUT', `/profile/${enc(ctx.ra)}/displayname`, ctx.asToken, ctx.ra, { displayname: name }).catch(
+  const result = await call('profile', 'PUT', `/profile/${enc(ctx.ra)}/displayname`, ctx.hsTarget, ctx.ra, { displayname: name }).catch(
     () => ({ ok: false, status: 0, json: undefined }),
   );
   if (result.ok) remember(displayNames, ctx.ra, name);
   else console.warn('[matrix:relay] could not set a relay identity display name:', result.status);
 }
 
-async function membershipOf(asToken: string, roomId: string, ra: string): Promise<string | undefined> {
-  const member = await call('membership', 'GET', `/rooms/${enc(roomId)}/state/m.room.member/${enc(ra)}`, asToken);
+async function membershipOf(hsTarget: HsTarget, roomId: string, ra: string): Promise<string | undefined> {
+  const member = await call('membership', 'GET', `/rooms/${enc(roomId)}/state/m.room.member/${enc(ra)}`, hsTarget);
   if (member.ok) return typeof member.json?.membership === 'string' ? member.json.membership : undefined;
   if (member.status === 404 && member.json?.errcode === 'M_NOT_FOUND') return undefined;
   throw refused('membership', member);
@@ -452,17 +437,17 @@ async function ensureRelayIdentity(
   if (!recheck && ready.has(key)) return 'ready';
   return exclusive(key, async () => {
     if (!recheck && ready.has(key)) return 'ready';
-    const membership = await membershipOf(ctx.asToken, ctx.roomId, ctx.ra);
+    const membership = await membershipOf(ctx.hsTarget, ctx.roomId, ctx.ra);
     if (membership === 'ban') throw forbidden('banned from this room', 'membership');
     if (membership !== 'join' || recheck) await askMayJoin(ctx);
     const outcome = await ensureLevel(ctx, eventType);
     if (outcome === 'full') return outcome;
     if (membership !== 'join') {
       if (membership !== 'invite') {
-        const invite = await call('invite', 'POST', `/rooms/${enc(ctx.roomId)}/invite`, ctx.asToken, undefined, { user_id: ctx.ra });
+        const invite = await call('invite', 'POST', `/rooms/${enc(ctx.roomId)}/invite`, ctx.hsTarget, undefined, { user_id: ctx.ra });
         if (!invite.ok) throw refused('invite', invite);
       }
-      const join = await call('join', 'POST', `/rooms/${enc(ctx.roomId)}/join`, ctx.asToken, ctx.ra, {});
+      const join = await call('join', 'POST', `/rooms/${enc(ctx.roomId)}/join`, ctx.hsTarget, ctx.ra, {});
       if (!join.ok) throw refused('join', join);
     }
     remember(ready, key, true);
@@ -484,9 +469,9 @@ async function deliver(ctx: RelayContext, input: MatrixRelayIdentitySend, redact
   const asUser = asRelay ? ctx.ra : undefined;
   const result =
     redacts !== undefined
-      ? await call('send', 'PUT', `/rooms/${room}/redact/${enc(redacts)}/${txn}`, ctx.asToken, asUser,
+      ? await call('send', 'PUT', `/rooms/${room}/redact/${enc(redacts)}/${txn}`, ctx.hsTarget, asUser,
           typeof input.content.reason === 'string' ? { reason: input.content.reason } : {})
-      : await call('send', 'PUT', `/rooms/${room}/send/${enc(input.eventType)}/${txn}`, ctx.asToken, asUser, input.content);
+      : await call('send', 'PUT', `/rooms/${room}/send/${enc(input.eventType)}/${txn}`, ctx.hsTarget, asUser, input.content);
   const eventId = result.json?.event_id;
   if (!result.ok || typeof eventId !== 'string' || !eventId) {
     throw refused('send', result, result.status === 403 ? 'forbidden' : 'refused');
@@ -524,6 +509,9 @@ function validate(input: MatrixRelayIdentitySend, options: MatrixRelayIdentityOp
   if (typeof txnId !== 'string' || !txnId || txnId.length > 255) throw invalid('txnId is required');
   if (displayName !== undefined && typeof displayName !== 'string') throw invalid('displayName must be a string');
   if (!isRecord(options) || typeof options.mayJoin !== 'function') throw invalid('options.mayJoin is required');
+  if (typeof config.recordRelayIdentity !== 'function') {
+    throw new MatrixRelayIdentityError('not-configured', 'Matrix relay identity: config.recordRelayIdentity is required');
+  }
   if (options.sendLevel !== undefined && (!isLevel(options.sendLevel) || options.sendLevel < 0)) {
     throw invalid('sendLevel must be a non-negative integer');
   }
@@ -554,13 +542,16 @@ export async function sendAsRelayIdentity(
   options: MatrixRelayIdentityOptions,
 ): Promise<MatrixRelayIdentitySendResult> {
   const checked = validate(input, options, config);
-  const asToken = requireAsToken(config, (message) => new MatrixRelayIdentityError('not-configured', message));
+  const hsTarget: HsTarget = {
+    token: requireAsToken(config, (message) => new MatrixRelayIdentityError('not-configured', message)),
+    timeoutMs: config.homeserverTimeoutMs,
+  };
   const ra = await relayMxidFor(checked.webId, config);
   // The stamp names the author, and the relay identity is always the caller's: they must agree.
   if (checked.stampId && !sameWebId(checked.stampId, checked.webId) && checked.stampId !== (await matrixMxidFor(checked.webId, config))) {
     throw invalid("the author stamp names someone other than this person's WebID or main id");
   }
-  const ctx: RelayContext = { asToken, config, options, webId: checked.webId, roomId: input.roomId, ra };
+  const ctx: RelayContext = { hsTarget, config, options, webId: checked.webId, roomId: input.roomId, ra };
   const key = `${config.serverName}\n${input.roomId}\n${ra}\n${input.txnId}`;
   if (input.eventType !== REDACTION) return send(ctx, input, checked.target, key);
   const running = redactions.get(key);
@@ -585,7 +576,7 @@ async function send(
   let original: Awaited<ReturnType<typeof call>> | undefined;
   // A redaction always reads its target, so a retry finds one that already landed.
   if (target !== undefined && (!path || input.eventType === REDACTION)) {
-    original = await call('original', 'GET', `/rooms/${enc(input.roomId)}/event/${enc(target)}`, ctx.asToken);
+    original = await call('original', 'GET', `/rooms/${enc(input.roomId)}/event/${enc(target)}`, ctx.hsTarget);
     if (original.status === 404) {
       throw new MatrixRelayIdentityError('not-own-event', 'Matrix relay identity: the original event was not found', {
         status: 404,
@@ -596,7 +587,7 @@ async function send(
     const sender = original.json?.sender;
     if (!path) {
       if (sender === ctx.ra) path = 'relay-identity';
-      else if (typeof sender === 'string' && sender === (await botMxid(ctx.asToken)) && (await stampedByCaller(ctx, original.json?.content))) {
+      else if (typeof sender === 'string' && sender === (await botMxid(ctx.hsTarget)) && (await stampedByCaller(ctx, original.json?.content))) {
         path = 'bot-original';
       } else {
         throw new MatrixRelayIdentityError('not-own-event', 'Matrix relay identity: the original was sent by someone else', {
@@ -620,7 +611,7 @@ async function send(
     }
   }
   const asRelay = path === 'relay-identity';
-  const sender = asRelay ? ctx.ra : await botMxid(ctx.asToken);
+  const sender = asRelay ? ctx.ra : await botMxid(ctx.hsTarget);
   // Fixed before the send, so a retry of this txnId never switches sender.
   remember(paths, key, path);
   const redacts = input.eventType === REDACTION ? target : undefined;
@@ -655,22 +646,25 @@ export async function removeRelayIdentityFromRoom(
   if (!isRecord(options) || (options.reason !== undefined && typeof options.reason !== 'string')) {
     throw invalid('reason must be a string');
   }
-  const asToken = requireAsToken(config, (message) => new MatrixRelayIdentityError('not-configured', message));
+  const hsTarget: HsTarget = {
+    token: requireAsToken(config, (message) => new MatrixRelayIdentityError('not-configured', message)),
+    timeoutMs: config.homeserverTimeoutMs,
+  };
   const ra = await relayMxidFor(canonicalId, config);
   const key = `${roomId}\n${ra}`;
   return exclusive(key, async () => {
     ready.delete(key);
     let kicked = false;
     const present = (membership: string | undefined) => membership === 'join' || membership === 'invite' || membership === 'knock';
-    if (present(await membershipOf(asToken, roomId, ra))) {
-      const kick = await call('kick', 'POST', `/rooms/${enc(roomId)}/kick`, asToken, undefined, {
+    if (present(await membershipOf(hsTarget, roomId, ra))) {
+      const kick = await call('kick', 'POST', `/rooms/${enc(roomId)}/kick`, hsTarget, undefined, {
         user_id: ra,
         ...(options.reason ? { reason: options.reason } : {}),
       });
       if (kick.ok) kicked = true;
-      else if (present(await membershipOf(asToken, roomId, ra))) throw refused('kick', kick); // gone meanwhile is success
+      else if (present(await membershipOf(hsTarget, roomId, ra))) throw refused('kick', kick); // gone meanwhile is success
     }
-    const levelRemoved = await dropLevel(asToken, roomId, ra);
+    const levelRemoved = await dropLevel(hsTarget, roomId, ra);
     return { relayMxid: ra, kicked, levelRemoved };
   });
 }

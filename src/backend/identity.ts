@@ -11,6 +11,7 @@
 import {
   bridgeTarget,
   DEFAULT_WEBID_ACCOUNT_DATA,
+  homeserverTimeout,
   hs,
   HS_URL,
   MatrixBridgeError,
@@ -70,6 +71,17 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
    * sent as them. Unset: ignore lists name main ids only, exactly as before.
    */
   relayIdentities?: boolean;
+  /**
+   * Required with `relayIdentities` and by `sendAsRelayIdentity`: record a
+   * person's relay identity for reverse lookup, separately from
+   * `recordIdentity`, so a host that keeps one Matrix id per WebID never has
+   * its main id replaced. Unlike `recordIdentity` it is fatal: a relay
+   * identity the host cannot resolve would be an unknown member in its rooms
+   * (and lose the host's membership and age rules), so nothing is sent.
+   */
+  recordRelayIdentity?: (webId: string, relayMxid: string) => Promise<unknown>;
+  /** Milliseconds before a homeserver request counts as unreachable. Default 10000. */
+  homeserverTimeoutMs?: number;
 }
 
 
@@ -136,6 +148,9 @@ async function mintSession(
     '/register',
     { type: 'm.login.application_service', username: localpart },
     asToken,
+    '',
+    'POST',
+    config.homeserverTimeoutMs,
   );
   if (!session.ok && session.json?.errcode === 'M_USER_IN_USE') {
     session = await hs(
@@ -145,6 +160,9 @@ async function mintSession(
         identifier: { type: 'm.id.user', user: localpart },
       },
       asToken,
+      '',
+      'POST',
+      config.homeserverTimeoutMs,
     );
   }
   if (!session.ok || !session.json?.access_token) {
@@ -166,6 +184,7 @@ async function mintSession(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${accessToken}`,
       },
+      signal: AbortSignal.timeout(homeserverTimeout(config.homeserverTimeoutMs)),
       body: JSON.stringify({ webId }),
     },
   ).catch(() => {});
@@ -181,6 +200,7 @@ async function mintSession(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${accessToken}`,
         },
+        signal: AbortSignal.timeout(homeserverTimeout(config.homeserverTimeoutMs)),
         body: JSON.stringify({ displayname: displayName.trim() }),
       },
     ).catch(() => {});
@@ -211,6 +231,7 @@ async function mintSession(
         asToken,
         `?user_id=${encodeURIComponent(mxid)}`,
         'DELETE',
+        config.homeserverTimeoutMs,
       ).catch((error: unknown) => ({ ok: false, status: 0, json: undefined, error }));
       let leftover = '';
       if (!removed.ok) {
@@ -259,10 +280,11 @@ async function revokeCall(
   asToken: string,
   mxid: string,
   method: 'POST' | 'DELETE',
+  timeoutMs?: number,
 ): Promise<void> {
   let result: Awaited<ReturnType<typeof hs>>;
   try {
-    result = await hs(path, {}, asToken, `?user_id=${encodeURIComponent(mxid)}`, method);
+    result = await hs(path, {}, asToken, `?user_id=${encodeURIComponent(mxid)}`, method, timeoutMs);
   } catch (cause) {
     throw new MatrixRevocationError('unreachable', 'Matrix revocation failed: homeserver unreachable', { cause });
   }
@@ -300,7 +322,7 @@ export async function revokeMatrixDevice(
     throw new TypeError('revokeMatrixDevice requires a deviceId');
   }
   const { asToken, mxid } = await revocationTarget(webId, config);
-  await revokeCall(`/devices/${encodeURIComponent(deviceId)}`, asToken, mxid, 'DELETE');
+  await revokeCall(`/devices/${encodeURIComponent(deviceId)}`, asToken, mxid, 'DELETE', config.homeserverTimeoutMs);
   return { mxid, deviceId };
 }
 
@@ -329,14 +351,14 @@ export async function revokeMatrixSessions(
   try {
     let firstError: unknown;
     try {
-      await revokeCall('/logout/all', asToken, mxid, 'POST');
+      await revokeCall('/logout/all', asToken, mxid, 'POST', config.homeserverTimeoutMs);
     } catch (error) {
       firstError = error;
     }
     const raced = [...(mintsInFlight.get(mxid) ?? [])];
     if (raced.length) {
       await Promise.allSettled(raced);
-      await revokeCall('/logout/all', asToken, mxid, 'POST');
+      await revokeCall('/logout/all', asToken, mxid, 'POST', config.homeserverTimeoutMs);
       firstError = undefined;
     }
     if (firstError !== undefined) throw firstError;

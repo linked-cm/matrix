@@ -5,7 +5,14 @@
  * Whose lists name whom is host policy.
  */
 import { canonicalWebId } from '../mxid.js';
-import { bridgeTarget, hs, isRecord, MatrixBridgeError, serialized as inQueue } from './bridge.js';
+import {
+  bridgeTarget,
+  homeserverCaller,
+  type HsResult,
+  isRecord,
+  MatrixBridgeError,
+  serialized as inQueue,
+} from './bridge.js';
 import type { MatrixBridgeConfig } from './identity.js';
 import { matrixMxidFor, relayMxidFor } from './mxid.js';
 
@@ -46,6 +53,7 @@ interface Target {
   asToken: string;
   mxid: string;
   recordType: string;
+  timeoutMs?: number;
 }
 
 const has = (list: Record<string, unknown>, mxid: string) =>
@@ -55,27 +63,19 @@ const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
 const sameKeys = (a: Record<string, unknown>, b: Record<string, unknown>) =>
   sameSet(new Set(Object.keys(a)), new Set(Object.keys(b)));
 
-function refused(what: string, result?: { status: number; json: any }): MatrixIgnoreError {
-  const errcode = typeof result?.json?.errcode === 'string' ? result.json.errcode : undefined;
-  return new MatrixIgnoreError(
-    'refused',
-    `Matrix ignore failed (${what})${result ? `: ${errcode ?? result.status} ${result.json?.error ?? ''}` : ''}`.trim(),
-    { status: result?.status, errcode },
-  );
-}
+const homeserver = homeserverCaller<string>(
+  'Matrix ignore failed',
+  (kind, message, details) => new MatrixIgnoreError(kind as MatrixIgnoreErrorKind, message, details),
+);
+const refused = (what: string, result?: HsResult) => homeserver.refused(what, result) as MatrixIgnoreError;
 
-async function call(method: 'GET' | 'PUT', path: string, target: Target, asUser = true, body?: unknown) {
-  try {
-    const query = asUser ? `?user_id=${encodeURIComponent(target.mxid)}` : '';
-    return await hs(path, body, target.asToken, query, method);
-  } catch (cause) {
-    throw new MatrixIgnoreError('unreachable', 'Matrix ignore failed: homeserver unreachable', { cause });
-  }
-}
+/** One call as the person (or as the appservice when `asUser` is false). */
+const call = (what: string, method: 'GET' | 'PUT', path: string, target: Target, asUser = true, body?: unknown) =>
+  homeserver.call(what, method, path, { token: target.asToken, timeoutMs: target.timeoutMs }, asUser ? target.mxid : undefined, body);
 
 /** Only `404 M_NOT_FOUND` from the profile endpoint means "no account yet"; any other failure is an error. */
 async function accountExists(target: Target): Promise<boolean> {
-  const result = await call('GET', `/profile/${encodeURIComponent(target.mxid)}`, target, false);
+  const result = await call('account lookup', 'GET', `/profile/${encodeURIComponent(target.mxid)}`, target, false);
   if (result.ok) return true;
   if (result.status === 404 && result.json?.errcode === 'M_NOT_FOUND') return false;
   throw refused('account lookup', result);
@@ -86,7 +86,7 @@ const accountDataPath = (target: Target, type: string) =>
 
 /** One account-data event, read as the person: absent is `{}`; anything unparseable refuses. */
 async function readAccountData(target: Target, type: string): Promise<Record<string, unknown>> {
-  const result = await call('GET', accountDataPath(target, type), target);
+  const result = await call(`read ${type}`, 'GET', accountDataPath(target, type), target);
   if (result.ok) {
     if (!isRecord(result.json)) throw refused(`unparseable ${type}`, result);
     return result.json;
@@ -96,7 +96,7 @@ async function readAccountData(target: Target, type: string): Promise<Record<str
 }
 
 async function writeAccountData(target: Target, type: string, content: Record<string, unknown>): Promise<void> {
-  const result = await call('PUT', accountDataPath(target, type), target, true, content);
+  const result = await call(`write ${type}`, 'PUT', accountDataPath(target, type), target, true, content);
   if (!result.ok) throw refused(`write ${type}`, result);
 }
 
@@ -261,9 +261,21 @@ function otherWebId(webId: unknown): string {
   }
 }
 
+/** With `relayIdentities`, the host must be able to resolve relay identities back to people. */
+function assertRelayRecording(config: MatrixBridgeConfig): void {
+  if (config.relayIdentities === true && typeof config.recordRelayIdentity !== 'function') {
+    throw new MatrixIgnoreError('not-configured', 'Matrix ignore failed: relayIdentities needs recordRelayIdentity');
+  }
+}
+
 async function targetFor(webId: string, config: MatrixBridgeConfig): Promise<Target> {
   const { asToken, mxid } = await bridgeTarget(webId, config, (message) => new MatrixIgnoreError('not-configured', message));
-  return { asToken, mxid, recordType: config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA };
+  return {
+    asToken,
+    mxid,
+    recordType: config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA,
+    timeoutMs: config.homeserverTimeoutMs,
+  };
 }
 
 /**
@@ -282,6 +294,7 @@ export function setMatrixIgnore(
     const from = personWebId(fromWebId, 'setMatrixIgnore');
     const to = otherWebId(toWebId);
     if (from === to) throw new TypeError('setMatrixIgnore requires two different people');
+    assertRelayRecording(config);
     return serialized(queueKey(from, config), async () => {
       const target = await targetFor(from, config);
       if (!(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
@@ -326,6 +339,7 @@ function reconcile(
 ): Promise<MatrixIgnoreResult> {
   try {
     const person = personWebId(webId, 'reconcileMatrixIgnores');
+    assertRelayRecording(config);
     return serialized(queueKey(person, config), async () => {
       // A deferred source is read inside the queue, ordered with other changes.
       const others = typeof source === 'function' ? webIdsOf(await source(), person) : source;

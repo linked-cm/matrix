@@ -7,6 +7,7 @@ import {
   setMatrixIgnore,
   type MatrixBridgeConfig,
 } from '../src/backend/index.js';
+import { baseHomeserver } from './fakeHomeserver.js';
 
 const SERVER_NAME = 'chat.example.org';
 const AS_TOKEN = 'as-token';
@@ -17,53 +18,9 @@ const LIST = 'm.ignored_user_list';
 const RECORD = 'cm.linked.managed_ignores';
 
 const base: MatrixBridgeConfig = { serverName: SERVER_NAME, registrationPath: 'tests/nonexistent-registration-relay-ignores.yaml' };
-const on: MatrixBridgeConfig = { ...base, relayIdentities: true };
+const on: MatrixBridgeConfig = { ...base, relayIdentities: true, recordRelayIdentity: async () => undefined };
 
-/** Accounts and per-user account data, with the appservice `user_id` assertion. */
-function accountDataHomeserver(registered: string[]) {
-  const accounts = new Set(registered);
-  const data = new Map<string, Map<string, unknown>>();
-  const requests: { method: string; path: string }[] = [];
-  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
-  const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
-    const url = new URL(String(input));
-    const method = init?.method ?? 'GET';
-    const path = decodeURIComponent(url.pathname.replace('/_matrix/client/v3', ''));
-    const body = init?.body === undefined ? undefined : JSON.parse(String(init.body));
-    requests.push({ method, path });
-    let m: RegExpMatchArray | null;
-    if ((m = path.match(/^\/profile\/([^/]+)$/))) return accounts.has(m[1]!) ? json(200, {}) : json(404, { errcode: 'M_NOT_FOUND' });
-    if ((m = path.match(/^\/user\/([^/]+)\/account_data\/([^/]+)$/))) {
-      const [, mxid, type] = m as unknown as [string, string, string];
-      if (url.searchParams.get('user_id') !== mxid) return json(403, { errcode: 'M_FORBIDDEN' });
-      const store = data.get(mxid) ?? new Map<string, unknown>();
-      data.set(mxid, store);
-      if (method === 'GET') return store.has(type) ? json(200, structuredClone(store.get(type))) : json(404, { errcode: 'M_NOT_FOUND' });
-      store.set(type, body);
-      return json(200, {});
-    }
-    if (path === '/register') {
-      accounts.add(`@${body.username}:${SERVER_NAME}`);
-      return json(200, { access_token: `token-${body.username}`, device_id: 'DEV' });
-    }
-    return json(200, {});
-  });
-  return {
-    fetchMock,
-    requests,
-    set(mxid: string, type: string, content: unknown) {
-      const store = data.get(mxid) ?? new Map<string, unknown>();
-      store.set(type, content);
-      data.set(mxid, store);
-    },
-    get(mxid: string, type = LIST): any {
-      return data.get(mxid)?.get(type);
-    },
-    ignored(mxid: string): string[] {
-      return Object.keys(this.get(mxid)?.ignored_users ?? {}).sort();
-    },
-  };
-}
+const accountDataHomeserver = (registered: string[]) => baseHomeserver({ registered, delay: false });
 
 let A: string, B: string, RB: string, C: string, RC: string, RA: string;
 beforeEach(async () => {
@@ -154,5 +111,28 @@ describe('control: without relayIdentities nothing changes', () => {
     expect(hs.ignored(A)).toEqual(sorted(B, RB));
     await reconcileMatrixIgnores(ALICE, [BOB], base);
     expect(hs.ignored(A)).toEqual([B]);
+  });
+});
+
+describe('relayIdentities needs recordRelayIdentity', () => {
+  it('setMatrixIgnore and reconcile refuse not-configured before any call (control: with it, and with the option off)', async () => {
+    const hs = accountDataHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    const bare: MatrixBridgeConfig = { ...base, relayIdentities: true };
+    await expect(setMatrixIgnore(ALICE, BOB, true, bare)).rejects.toMatchObject({ kind: 'not-configured' });
+    await expect(reconcileMatrixIgnores(ALICE, [BOB], bare)).rejects.toMatchObject({ kind: 'not-configured' });
+    expect(hs.fetchMock).not.toHaveBeenCalled();
+    expect((await setMatrixIgnore(ALICE, BOB, true, on)).status).toBe('updated');
+    expect((await setMatrixIgnore(ALICE, CAROL, true, base)).status).toBe('updated');
+  });
+
+  it('a hung request is unreachable after homeserverTimeoutMs, and the person’s queue moves on', async () => {
+    const hs = accountDataHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    let hang = true;
+    hs.hang((r) => hang && r.path.startsWith('/profile/'));
+    await expect(setMatrixIgnore(ALICE, BOB, true, { ...base, homeserverTimeoutMs: 50 })).rejects.toMatchObject({ kind: 'unreachable' });
+    hang = false;
+    expect((await setMatrixIgnore(ALICE, BOB, true, base)).status).toBe('updated');
   });
 });

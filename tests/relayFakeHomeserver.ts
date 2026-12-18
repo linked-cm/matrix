@@ -1,20 +1,17 @@
-import { vi } from 'vitest';
+import { baseHomeserver, json, SERVER, type FakeRequest } from './fakeHomeserver.js';
 
 /**
- * In-memory homeserver for relay-identity tests, modelled on Continuwuity
- * 26.7.1 as probed: appservice registration (with `inhibit_login`),
+ * The shared fake homeserver (`fakeHomeserver.ts`) with rooms, modelled on
+ * Continuwuity 26.7.1 as probed: registration honouring `inhibit_login`,
  * masquerade (`?user_id=`, allowed even for an unregistered namespaced user,
- * as Continuwuity does), room membership, power levels enforced on sends,
- * room v12's refusal of a levels event listing the creator, the 65535-byte
- * event limit counting `prev_content`, per-sender transaction ids on sends
- * (redactions are not deduplicated), and the `m.ignored_user_list` filter on
- * what a person sees.
+ * as Continuwuity does), membership, power levels enforced on sends, room
+ * v12's refusal of a levels event listing the creator, the 65535-byte event
+ * limit counting `prev_content`, `prev_content` and `redacted_because` on
+ * fetched events, per-sender transaction ids on sends (redactions are not
+ * deduplicated), and the `m.ignored_user_list` filter on what a person sees.
  */
-export const SERVER = 'chat.example.org';
-export const AS_TOKEN = 'as-token';
+export { AS_TOKEN, SERVER, type Fault } from './fakeHomeserver.js';
 export const BOT = `@relay:${SERVER}`;
-
-export type Fault = '500' | 'throw' | 'applied-500' | 'applied-throw';
 
 export interface FakeEvent {
   event_id: string;
@@ -32,18 +29,11 @@ interface FakeRoom {
 }
 
 export function relayHomeserver(options: { delay?: boolean; whoami?: string } = {}) {
-  const registered = new Set<string>();
   const rooms = new Map<string, FakeRoom>();
   const displayNames = new Map<string, string>();
   const ignored = new Map<string, Set<string>>();
   const stateEvents = new Map<string, Record<string, unknown>>();
-  const devices = new Map<string, string[]>();
-  const accountData = new Map<string, unknown>();
-  const requests: { method: string; path: string; user: string | null; body: any }[] = [];
-  const interceptors: ((req: { method: string; path: string; user: string | null; body: any }) => Response | void)[] = [];
-  let fault: { at: number; kind: Fault } | undefined;
   let counter = 0;
-  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
   const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 
   // Room v12: the creator (the bot) has unlimited power and is never in `users`.
@@ -55,54 +45,10 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
       : (room.levels.users_default ?? 0);
   const required = (room: FakeRoom, type: string) => room.levels.events?.[type] ?? room.levels.events_default ?? 0;
 
-  const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
-    if (options.delay !== false) await new Promise((resolve) => setTimeout(resolve, Math.random() * 3));
-    const url = new URL(String(input));
-    const method = init?.method ?? 'GET';
-    const path = decodeURIComponent(url.pathname.replace('/_matrix/client/v3', ''));
-    const body = init?.body === undefined ? undefined : JSON.parse(String(init.body));
-    const user = url.searchParams.get('user_id');
-    requests.push({ method, path, user, body });
-    for (const intercept of [...interceptors]) {
-      const answer = intercept({ method, path, user, body });
-      if (answer) return answer;
-    }
-    const now = fault && fault.at === requests.length ? fault.kind : undefined;
-    if (now === '500') return json(500, { errcode: 'M_UNKNOWN' });
-    if (now === 'throw') throw new TypeError('fetch failed');
-    const response = serve(method, path, user, body, init);
-    if (now === 'applied-500') return json(500, { errcode: 'M_UNKNOWN' });
-    if (now === 'applied-throw') throw new TypeError('fetch failed');
-    return response;
-  });
-
-  function serve(method: string, path: string, user: string | null, body: any, init?: RequestInit): Response {
-    // A login the homeserver issued despite inhibit_login can end itself.
-    if (method === 'POST' && path === '/logout') return json(200, {});
-    if ((init?.headers as Record<string, string>)?.Authorization !== `Bearer ${AS_TOKEN}`) {
-      return json(401, { errcode: 'M_UNKNOWN_TOKEN' });
-    }
+  function route({ method, path, user, body }: FakeRequest): Response | undefined {
     const actor = user ?? BOT;
     let m: RegExpMatchArray | null;
     if (method === 'GET' && path === '/account/whoami') return json(200, { user_id: options.whoami ?? BOT });
-    if (method === 'POST' && path === '/register') {
-      const mxid = `@${body.username}:${SERVER}`;
-      if (registered.has(mxid)) return json(400, { errcode: 'M_USER_IN_USE' });
-      registered.add(mxid);
-      if (body.inhibit_login === true) return json(200, { user_id: mxid });
-      devices.set(mxid, ['DEV']);
-      return json(200, { user_id: mxid, access_token: `token-${body.username}`, device_id: 'DEV' });
-    }
-    if ((m = path.match(/^\/user\/([^/]+)\/account_data\/([^/]+)$/)) && method === 'PUT') {
-      if (actor !== m[1]) return json(403, { errcode: 'M_FORBIDDEN' });
-      accountData.set(`${m[1]}\n${m[2]}`, structuredClone(body));
-      return json(200, {});
-    }
-    if (method === 'GET' && path === '/devices') return json(200, { devices: (devices.get(actor) ?? []).map((device_id) => ({ device_id })) });
-    if (method === 'POST' && path === '/logout/all') {
-      devices.delete(actor);
-      return json(200, {});
-    }
     if ((m = path.match(/^\/profile\/([^/]+)\/displayname$/)) && method === 'PUT') {
       if (actor !== m[1]) return json(403, { errcode: 'M_FORBIDDEN' });
       displayNames.set(m[1]!, body.displayname);
@@ -180,18 +126,22 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
         return json(200, { event_id });
       }
     }
-    return json(404, { errcode: 'M_UNRECOGNIZED' });
+    return undefined;
   }
 
-  const hs = {
-    fetchMock,
-    requests,
-    registered,
+  const base = baseHomeserver({
+    delay: options.delay,
+    strictRegister: true,
+    route,
+    unknown: () => json(404, { errcode: 'M_UNRECOGNIZED' }),
+  });
+  return {
+    ...base,
+    registered: base.accounts,
     rooms,
     displayNames,
-    devices,
     /** Account data `type` of `mxid`. */
-    accountData: (mxid: string, type: string) => accountData.get(`${mxid}\n${type}`),
+    accountData: (mxid: string, type: string) => base.get(mxid, type),
     /** A moderated room the bot created (room v12: the bot is not in `users`). */
     room(roomId: string, levels: Record<string, any> = {}) {
       const room: FakeRoom = {
@@ -229,13 +179,6 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
       room.events.push({ event_id, sender, type: 'm.room.message', content });
       return event_id;
     },
-    /** The `nth` request from now (1-based) fails as `kind`. */
-    fault(nth: number, kind: Fault) {
-      fault = { at: requests.length + nth, kind };
-    },
-    intercept(fn: (req: { method: string; path: string; user: string | null; body: any }) => Response | void) {
-      interceptors.push(fn);
-    },
     ignore(viewer: string, ...others: string[]) {
       ignored.set(viewer, new Set([...(ignored.get(viewer) ?? []), ...others]));
     },
@@ -244,7 +187,5 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
       const list = ignored.get(viewer) ?? new Set<string>();
       return (rooms.get(roomId)?.events ?? []).filter((e) => !list.has(e.sender));
     },
-    json,
   };
-  return hs;
 }

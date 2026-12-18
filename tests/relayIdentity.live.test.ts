@@ -85,7 +85,7 @@ describe.skipIf(!LIVE)('relay identities on the local homeserver', () => {
     const whoami = await call('GET', '/account/whoami');
     bot = whoami.json.user_id;
     server = bot.slice(bot.indexOf(':') + 1);
-    config = { serverName: server, relayIdentities: true };
+    config = { serverName: server, relayIdentities: true, recordRelayIdentity: async () => undefined };
     [A, RA] = await Promise.all([matrixMxidFor(POSTER, config), relayMxidFor(POSTER, config)]);
 
     for (const localpart of [IGNORER, CONTROL]) {

@@ -79,17 +79,66 @@ export async function hs(
   token: string,
   query = '',
   method: 'GET' | 'PUT' | 'POST' | 'DELETE' = 'POST',
-): Promise<{ ok: boolean; status: number; json: any }> {
+  timeoutMs?: number,
+): Promise<HsResult> {
   const res = await fetch(`${HS_URL()}/_matrix/client/v3${path}${query}`, {
     method,
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
+    // A hung request must not hold a queue (a person's ignores, a room's levels) forever.
+    signal: AbortSignal.timeout(homeserverTimeout(timeoutMs)),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const json: any = await res.json().catch(() => undefined);
   return { ok: res.ok, status: res.status, json };
+}
+
+/** The default for `MatrixBridgeConfig.homeserverTimeoutMs`. */
+export const DEFAULT_HOMESERVER_TIMEOUT_MS = 10_000;
+
+export const homeserverTimeout = (timeoutMs: unknown): number =>
+  typeof timeoutMs === 'number' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_HOMESERVER_TIMEOUT_MS;
+
+export type HsResult = { ok: boolean; status: number; json: any };
+
+/** The appservice token and the request timeout, for `homeserverCaller`. */
+export interface HsTarget {
+  token: string;
+  timeoutMs?: number;
+}
+
+type ErrorDetails<S extends string> = { status?: number; errcode?: string; cause?: unknown; step: S };
+
+/**
+ * `call` and `refused` for one module, with its own typed error: a network
+ * failure or timeout is `unreachable`, a homeserver error `refused`.
+ */
+export function homeserverCaller<S extends string>(
+  prefix: string,
+  makeError: (kind: 'unreachable' | 'refused' | (string & {}), message: string, details: ErrorDetails<S>) => Error,
+) {
+  const refused = (step: S, result?: Pick<HsResult, 'status' | 'json'>, kind: string = 'refused'): Error => {
+    const errcode = typeof result?.json?.errcode === 'string' ? result.json.errcode : undefined;
+    const detail = result ? `: ${errcode ?? result.status} ${typeof result.json?.error === 'string' ? result.json.error : ''}` : '';
+    return makeError(kind, `${prefix} (${step})${detail}`.trim(), { status: result?.status, errcode, step });
+  };
+  const call = async (
+    step: S,
+    method: 'GET' | 'PUT' | 'POST' | 'DELETE',
+    path: string,
+    target: HsTarget,
+    asUser?: string,
+    body?: unknown,
+  ): Promise<HsResult> => {
+    try {
+      return await hs(path, body, target.token, asUser ? `?user_id=${encodeURIComponent(asUser)}` : '', method, target.timeoutMs);
+    } catch (cause) {
+      throw makeError('unreachable', `${prefix} (${step}): homeserver unreachable`, { cause, step });
+    }
+  };
+  return { call, refused };
 }
 
 /** Base of the backend's typed errors: a `kind`, plus the homeserver's answer when there was one. */

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ensureMatrixSession,
   matrixMxidFor,
   MatrixRelayIdentityError,
   relayMxidFor,
@@ -18,6 +19,7 @@ const ACTOR = 'cm.linked.actor';
 const config: MatrixBridgeConfig = {
   serverName: SERVER,
   registrationPath: 'tests/nonexistent-registration-relay.yaml',
+  recordRelayIdentity: async () => undefined,
 };
 
 let A: string, RA: string, B: string, RB: string;
@@ -771,19 +773,44 @@ describe('red-team findings', () => {
 describe('the host can map a relay identity back to its person', () => {
   const isInvite = (r: { method: string; path: string }) => r.method === 'POST' && r.path.endsWith('/invite');
 
-  it('writes the WebID account data and calls recordIdentity(webId, relayMxid), both before the first invite', async () => {
+  it('writes the WebID account data and calls recordRelayIdentity(webId, relayMxid), both before the first invite; never recordIdentity', async () => {
     const { hs } = setup();
     const recorded: [string, string, number][] = [];
-    const recordIdentity = async (webId: string, mxid: string) => {
+    const recordIdentity = vi.fn(async () => undefined);
+    const recordRelayIdentity = async (webId: string, mxid: string) => {
       recorded.push([webId, mxid, hs.requests.length]);
     };
-    await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), { ...config, recordIdentity }, allow);
+    await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), { ...config, recordIdentity, recordRelayIdentity }, allow);
     expect(hs.accountData(RA, 'cm.linked.webid')).toEqual({ webId: ALICE });
     expect(recorded.map(([w, m]) => [w, m])).toEqual([[ALICE, RA]]);
     expect(recorded[0]![2]).toBeLessThanOrEqual(hs.requests.findIndex(isInvite));
+    expect(recordIdentity).not.toHaveBeenCalled();
     // Once per process.
-    await sendAsRelayIdentity(post(ALICE, A, 'y', 't2'), { ...config, recordIdentity }, allow);
+    await sendAsRelayIdentity(post(ALICE, A, 'y', 't2'), { ...config, recordIdentity, recordRelayIdentity }, allow);
     expect(recorded).toHaveLength(1);
+  });
+
+  it('a host keeping one Matrix id per WebID keeps the main id (control: the relay id goes to its own map)', async () => {
+    const { hs } = setup();
+    vi.stubGlobal('fetch', hs.fetchMock);
+    const mainIds = new Map<string, string>();
+    const relayIds = new Map<string, string>();
+    const hostConfig: MatrixBridgeConfig = {
+      ...config,
+      recordIdentity: async (webId, mxid) => void mainIds.set(webId, mxid),
+      recordRelayIdentity: async (webId, mxid) => void relayIds.set(webId, mxid),
+    };
+    await ensureMatrixSession(ALICE, hostConfig);
+    await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), hostConfig, allow);
+    expect(mainIds.get(ALICE)).toBe(A);
+    expect(relayIds.get(ALICE)).toBe(RA);
+  });
+
+  it('recordRelayIdentity missing: not-configured before any call', async () => {
+    const { hs } = setup();
+    const { recordRelayIdentity: _omit, ...bare } = config;
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), bare, allow)).rejects.toMatchObject({ kind: 'not-configured' });
+    expect(hs.requests).toEqual([]);
   });
 
   it('the account data type follows webIdAccountDataType', async () => {
@@ -792,20 +819,20 @@ describe('the host can map a relay identity back to its person', () => {
     expect(hs.accountData(RA, 'org.example.webid')).toEqual({ webId: ALICE });
   });
 
-  it('recordIdentity failing: nothing invited or sent; the retry records and sends', async () => {
+  it('recordRelayIdentity failing: nothing invited or sent; the retry records and sends', async () => {
     const { hs, room } = setup();
     let fail = true;
-    const recordIdentity = async () => {
+    const recordRelayIdentity = async () => {
       if (fail) throw new Error('graph down');
     };
-    await expect(sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), { ...config, recordIdentity }, allow)).rejects.toMatchObject({
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), { ...config, recordRelayIdentity }, allow)).rejects.toMatchObject({
       kind: 'refused',
       step: 'register',
     });
     expect(hs.requests.some(isInvite)).toBe(false);
     expect(room.events).toEqual([]);
     fail = false;
-    expect((await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), { ...config, recordIdentity }, allow)).sender).toBe(RA);
+    expect((await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), { ...config, recordRelayIdentity }, allow)).sender).toBe(RA);
   });
 
   it('the WebID account data write failing: nothing invited or sent', async () => {
@@ -816,7 +843,7 @@ describe('the host can map a relay identity back to its person', () => {
     expect(room.events).toEqual([]);
   });
 
-  it('control: without recordIdentity the post goes out, with the account data written', async () => {
+  it('control: with a recorder that succeeds the post goes out, with the account data written', async () => {
     const { hs } = setup();
     expect((await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), config, allow)).sender).toBe(RA);
     expect(hs.accountData(RA, 'cm.linked.webid')).toEqual({ webId: ALICE });
@@ -840,5 +867,76 @@ describe('pr-review findings', () => {
     expect(room.events.filter((e) => e.type === 'm.room.redaction')).toEqual([]);
     const alices = hs.botPost(ROOM, { body: 'alice old', [ACTOR]: { id: ALICE } });
     expect(await sendAsRelayIdentity(redact(ALICE, alices, 'r1'), config, allow)).toMatchObject({ sender: BOT, via: 'bot-original' });
+  });
+});
+
+describe('robustness', () => {
+  const isLevelsPut = (r: { method: string; path: string }) => r.method === 'PUT' && r.path.includes('m.room.power_levels');
+
+  it('a hung request is unreachable after homeserverTimeoutMs, and the room queue moves on (control: the next poster)', async () => {
+    const { hs, room } = setup();
+    let hang = true;
+    hs.hang((r) => hang && r.method === 'GET' && r.path.includes('m.room.power_levels'));
+    const quick = { ...config, homeserverTimeoutMs: 50 };
+    const started = Date.now();
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'a', 't1'), quick, allow)).rejects.toMatchObject({ kind: 'unreachable', step: 'levels-read' });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    hang = false;
+    expect((await sendAsRelayIdentity(post(BOB, B, 'b', 't2'), quick, allow)).sender).toBe(RB);
+    expect(room.events.map((e) => e.sender)).toEqual([RB]);
+  });
+
+  it('giving up after three writes puts back the write ours replaced, then refuses', async () => {
+    const { hs, room } = setup();
+    let n = 0;
+    hs.intercept(({ method, path }) => {
+      // A moderator writes before each of the package's first three writes, then stops.
+      if (isLevelsPut({ method, path }) && n < 3) room.levels = { ...room.levels, users: { ...room.levels.users, [`@mod${n++}:${SERVER}`]: 1 } };
+    });
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'a', 't1'), config, allow)).rejects.toMatchObject({ kind: 'refused', step: 'levels-write' });
+    expect(room.levels.users).toEqual({ [`@mod0:${SERVER}`]: 1, [`@mod1:${SERVER}`]: 1, [`@mod2:${SERVER}`]: 1 });
+    expect(room.events).toEqual([]);
+  });
+
+  it('levels that never stop changing: refused with the lost write logged, never an endless loop', async () => {
+    const { hs, room } = setup();
+    let n = 0;
+    hs.intercept(({ method, path }) => {
+      if (isLevelsPut({ method, path })) room.levels = { ...room.levels, users: { ...room.levels.users, [`@m${n++}:${SERVER}`]: 1 } };
+    });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'a', 't1'), config, allow)).rejects.toMatchObject({ kind: 'refused' });
+    expect(hs.requests.filter(isLevelsPut)).toHaveLength(4);
+    expect(error).toHaveBeenCalled();
+    expect(room.events).toEqual([]);
+  });
+});
+
+describe('concurrent levels writes are merged key by key', () => {
+  const isLevelsPut = (r: { method: string; path: string }) => r.method === 'PUT' && r.path.includes('m.room.power_levels');
+
+  it('a moderator removing an entry and changing a field meanwhile: both kept, and the relay identity added', async () => {
+    const { hs, room } = setup();
+    room.levels.users = { [RB]: 50, '@keep:chat.example.org': 10 };
+    let once = true;
+    hs.intercept(({ method, path }) => {
+      if (once && isLevelsPut({ method, path })) {
+        once = false;
+        const users = { ...room.levels.users };
+        delete users[RB];
+        room.levels = { ...room.levels, users, kick: 90 };
+      }
+    });
+    await sendAsRelayIdentity(post(ALICE, A, 'a', 't1'), config, allow);
+    expect(room.levels.users).toEqual({ '@keep:chat.example.org': 10, [RA]: 50 });
+    expect(room.levels.kick).toBe(90);
+  });
+
+  it('control: with no concurrent write the other entries and fields are untouched', async () => {
+    const { room } = setup();
+    room.levels.users = { [RB]: 50, '@keep:chat.example.org': 10 };
+    await sendAsRelayIdentity(post(ALICE, A, 'a', 't1'), config, allow);
+    expect(room.levels.users).toEqual({ [RB]: 50, '@keep:chat.example.org': 10, [RA]: 50 });
+    expect(room.levels.kick).toBe(100);
   });
 });

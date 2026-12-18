@@ -15,7 +15,11 @@ const ALICE = 'https://alice.example.org/profile/card#me';
 const BOB = 'https://bob.example.org/profile/card#me';
 const ROOM = '!moderated:chat.example.org';
 const ACTOR = 'cm.linked.actor';
-const config: MatrixBridgeConfig = { serverName: SERVER, registrationPath: 'tests/nonexistent-registration-relay-membership.yaml' };
+const config: MatrixBridgeConfig = {
+  serverName: SERVER,
+  registrationPath: 'tests/nonexistent-registration-relay-membership.yaml',
+  recordRelayIdentity: async () => undefined,
+};
 
 let A: string, RA: string, B: string, RB: string;
 beforeEach(async () => {

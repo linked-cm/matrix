@@ -74,3 +74,50 @@ describe('relay identities are never sessions, revocations or ignore-list accoun
     expect(ok.code).toBe(200);
   });
 });
+
+describe('the session route ends a relay identity login an injected bridge minted', () => {
+  const relayIdentity = { webId: webIds[0]!, mxid: '@p_r_abcdefghijklmnopqrstuvwxyz:chat.example.org', accessToken: 'minted', deviceId: 'D', homeserverUrl: 'h' };
+
+  it('logs that login out before answering 502', async () => {
+    const order: string[] = [];
+    fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
+      order.push(`${String(url).replace(/^.*\/v3/, '')} ${(init?.headers as Record<string, string>)?.Authorization}`);
+      return new Response('{}', { status: 200 });
+    });
+    const handler = createMatrixSessionHandler({ resolveWebId: () => webIds[0], ensureSession: async () => relayIdentity });
+    const res = response();
+    res.json = (body: unknown) => (order.push('answered'), (res.body = body), res);
+    await handler({ body: {} } as any, res);
+    expect(res.code).toBe(502);
+    expect(order).toEqual(['/logout Bearer minted', 'answered']);
+  });
+
+  it('when the logout fails it still refuses, and says so', async () => {
+    fetchMock.mockImplementation(async () => new Response('{}', { status: 500 }));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const handler = createMatrixSessionHandler({ resolveWebId: () => webIds[0], ensureSession: async () => relayIdentity });
+    const res = response();
+    await handler({ body: {} } as any, res);
+    expect(res.code).toBe(502);
+    expect(error).toHaveBeenCalled();
+    error.mockRestore();
+  });
+
+  it('control: a main id is answered without any logout', async () => {
+    const handler = createMatrixSessionHandler({
+      resolveWebId: () => webIds[0],
+      ensureSession: async () => ({ ...relayIdentity, mxid: '@p_abcdefghijklmnopqrstuvwxyz:chat.example.org' }),
+    });
+    const res = response();
+    await handler({ body: {} } as any, res);
+    expect(res.code).toBe(200);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('relayIdentities without recordRelayIdentity is refused at construction (control: with it)', () => {
+    expect(() => createMatrixSessionHandler({ resolveWebId: () => webIds[0], serverName: SERVER, relayIdentities: true })).toThrow(/recordRelayIdentity/);
+    expect(() =>
+      createMatrixSessionHandler({ resolveWebId: () => webIds[0], serverName: SERVER, relayIdentities: true, recordRelayIdentity: async () => undefined }),
+    ).not.toThrow();
+  });
+});

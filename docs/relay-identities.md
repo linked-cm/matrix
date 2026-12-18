@@ -18,25 +18,53 @@ prefix or the key re-keys every relay identity (see AGENTS.md).
 
 It is registered with `inhibit_login`. If the homeserver issued a login anyway,
 or the account already exists, its devices are signed out before it is used.
-Session, revoke and ignore paths take WebIDs and derive main ids only; the
-session route also refuses a relay identity returned by an injected bridge.
+Session, revoke and ignore paths take WebIDs and derive main ids only. If an
+injected bridge hands the session route a relay identity, the route ends that
+login (`/logout` with its token) before refusing it.
 
 ## Sending
+
+```ts
+// In createMatrixEnforcedSendHandler's dispatch (the event already carries the stamp):
+dispatch: async (event) => {
+  const { eventId } = await sendAsRelayIdentity(
+    {
+      webId: event.callerId,
+      roomId: event.roomId,
+      eventType: event.eventType,
+      content: event.content,
+      txnId: event.transactionId ?? crypto.randomUUID(),
+      displayName: event.actor.name,
+    },
+    { ...bridgeConfig, relayIdentities: true, recordRelayIdentity: host.recordRelayIdentity },
+    { mayJoin: ({ webId, roomId }) => host.mayPostIn(webId, roomId) },
+  );
+  return { eventId };
+},
+```
 
 On a person's first post in a room, `sendAsRelayIdentity`:
 
 1. registers the relay identity, writes the WebID account data on it
    (`webIdAccountDataType`, as on main accounts) and calls
-   `config.recordIdentity(webId, relayMxid)`, so the host can map it back. A
-   failure here stops everything.
+   `config.recordRelayIdentity(webId, relayMxid)`, so the host can map it back.
+   That recorder is separate from `recordIdentity`, so a host keeping one
+   Matrix id per WebID never has its main id replaced. It is required (also by
+   the ignore paths and the session route when `relayIdentities` is on) and
+   fatal: a relay identity the host cannot resolve would be an unknown member
+   of its rooms, outside its membership and age rules. `recordIdentity` stays
+   non-fatal for main ids, where a mirror hiccup must not block a login.
 2. reads its membership. A ban is `forbidden`. Unless it is joined, the host's
    `mayJoin` is asked, once.
 3. gives it the send level by read-modify-write of the current power levels.
    Levels are never rebuilt (room v12 refuses a levels event that lists the
-   creator), one write per room at a time in this process. Each write is read
-   back through `unsigned.prev_content`: a write from elsewhere that landed in
-   between, such as a moderator's mute, is put back, with the entry added only
-   if it still allows one (three writes at most, then `refused`).
+   creator), one write per room at a time in this process. A Matrix state
+   write cannot be conditional, so each write is read back through
+   `unsigned.prev_content`. A write from elsewhere that landed in between, such
+   as a moderator's mute, is merged key by key into the room's state, and the
+   entry is added only if that state still allows one. After three writes the
+   package gives up (`refused`), writing the merged state back without its own
+   change.
 4. has the bot invite it and joins it by masquerade, then sends as it.
 
 Later posts make one call. If one is refused (403), the cached state is
@@ -50,25 +78,28 @@ checked: the package never sends state as a relay identity, and nothing else
 can act as one.
 
 Edits and redactions go as the original's sender: the person's relay identity,
-or the bot for older bot-sent events (`bot-original`). Any other sender is
-`not-own-event`. Who may edit what stays the host's check (`resolveEventActor`).
+or the bot for older bot-sent events whose stamp names the caller
+(`bot-original`). Anything else is `not-own-event`. Who may edit what stays the host's check (`resolveEventActor`).
 
 The author stamp must name the caller: their WebID or their main id.
 
 ## Retries
 
-The sender is fixed before the send and remembered per `txnId` (the process's
-last 10,000 sends), so a retry never switches between the relay identity and
-the bot. Continuwuity deduplicates masqueraded send txnIds per sender, even
+The sender is fixed before the send and remembered per `txnId`, so a retry
+never switches between the relay identity and the bot. Continuwuity deduplicates masqueraded send txnIds per sender, even
 concurrent ones, so a retried send lands once. The bot's txnIds are scoped to
 the author. Redactions are not deduplicated by the homeserver. A redaction
 therefore reads its target first and returns a redaction by the same sender
 that already landed, and concurrent calls with one txnId share one attempt.
 
+Every homeserver request times out after `homeserverTimeoutMs` (default
+10 s), as `unreachable`, so one hung request cannot hold a room's queue.
+
 ## Leaving a room
 
 `removeRelayIdentityFromRoom` kicks the relay identity (a ban stays) and drops
-its levels entry, with the same serialization and read-back. It is
+its levels entry, with the same serialization and read-back. A mute (an entry
+at or below `users_default`) is kept, so a later join cannot lift it. It is
 idempotent, and it waits for a send that is joining the relay identity to that
 room. Call it when the person leaves or is removed.
 
@@ -101,3 +132,5 @@ given `relayIdentityServer` (`createMatrixMessaging`, `useMatrixTransport`,
   that lands between the package's write and its read-back is not seen.
 - In `keyed` mode only the server knows relay identities, so a person's own
   client-side `ignoreAuthor` names the main id only.
+- `relayIdentityServer` is safe only while the appservice namespace `@p_.*` is
+  `exclusive: true`, so nobody else can register a relay-shaped id.
