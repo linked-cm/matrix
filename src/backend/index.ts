@@ -16,6 +16,7 @@ export {
   DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA,
   MatrixIgnoreError,
   reconcileMatrixIgnores,
+  setMatrixIgnore,
   setMatrixMutualIgnore,
   type MatrixIgnoreErrorKind,
   type MatrixIgnoreResult,

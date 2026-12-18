@@ -1,12 +1,12 @@
 /**
- * Mutual ignores — SERVER-ONLY. Puts two people in each other's
- * `m.ignored_user_list` (Matrix's standard per-user ignore), acting as each
- * person's puppet through the appservice, so the homeserver stops sending
- * each of them the other's events.
+ * Ignores — SERVER-ONLY. Adds people to a person's `m.ignored_user_list`
+ * (Matrix's standard per-user ignore), acting as that person's puppet through
+ * the appservice, so the homeserver stops sending them those people's events.
+ * Which lists name whom is host policy.
  *
  * The person's own ignores are kept. Entries this package writes are recorded
  * in a second account-data event (`managedIgnoresAccountDataType`), so lifting
- * a mutual ignore removes only those entries. The record is a separate event
+ * an ignore removes only those entries. The record is a separate event
  * because clients rewrite `m.ignored_user_list` whole (matrix-js-sdk's
  * `setIgnoredUsers` drops any extra key), which would lose a marker kept inside it.
  */
@@ -240,17 +240,54 @@ async function targetFor(webId: string, config: MatrixBridgeConfig, asToken: str
   };
 }
 
+/** Resolve and validate one directed pair. */
+async function directedPair(from: string, to: string, name: string, config: MatrixBridgeConfig) {
+  requireWebId(from, name);
+  requireWebId(to, name);
+  const asToken = asTokenFor(config);
+  const [source, target] = await Promise.all([
+    targetFor(from, config, asToken),
+    targetFor(to, config, asToken),
+  ]);
+  if (source.mxid === target.mxid) throw new TypeError(`${name} requires two different people`);
+  return { source, target };
+}
+
+const changeOne = (source: Target, otherMxid: string, on: boolean) =>
+  serialized(source.mxid, () =>
+    applyChange(source, { kind: on ? 'add' : 'remove', mxids: new Set([otherMxid]) }),
+  );
+
 /**
- * Privileged server primitive. With `on: true`, each of the two people ignores
- * the other in Matrix: the homeserver stops sending either of them the other's
- * events, in every room they share, and drops invites between them. With
- * `on: false`, only the entries this package added are removed; an ignore a
- * person set themselves stays.
+ * Privileged server primitive. With `on: true`, `fromWebId` ignores `toWebId`
+ * in Matrix: the homeserver stops sending `from` the events `to` sends, in
+ * every room they share, and drops `to`'s invites to `from`. Only `from`'s
+ * account data is written; `to`'s is never read or changed. With `on: false`,
+ * the entry is removed only if this package added it; an ignore `from` set
+ * themselves stays.
  *
- * Takes host identities (WebIDs) and resolves them to MXIDs with the bridge's
- * configured derivation. Idempotent. A person without a Matrix account yet is
- * skipped (`no-account`); apply it when they are provisioned, with
- * `reconcileMatrixIgnores` or the bridge's `ignoredWebIdsFor`.
+ * Which direction a host applies is host policy. `from`'s own client can read
+ * `from`'s list, so whoever is ignoring can see whom they ignore.
+ *
+ * Takes WebIDs and resolves them with the bridge's configured derivation.
+ * Idempotent. If `from` has no Matrix account yet the result is `no-account`;
+ * apply it at provisioning with `reconcileMatrixIgnores` or the bridge's
+ * `ignoredWebIdsFor`. Throws `MatrixIgnoreError`.
+ */
+export async function setMatrixIgnore(
+  fromWebId: string,
+  toWebId: string,
+  on: boolean,
+  config: MatrixBridgeConfig,
+): Promise<MatrixIgnoreResult> {
+  if (typeof on !== 'boolean') throw new TypeError('setMatrixIgnore requires on: boolean');
+  const { source, target } = await directedPair(fromWebId, toWebId, 'setMatrixIgnore', config);
+  return changeOne(source, target.mxid, on);
+}
+
+/**
+ * Convenience over `setMatrixIgnore` in both directions: `a` ignores `b` and
+ * `b` ignores `a`. Note that `b`'s own list then names `a`, and the reverse.
  *
  * Both sides are attempted even when one fails; the first failure is then
  * thrown as a `MatrixIgnoreError`.
@@ -261,21 +298,11 @@ export async function setMatrixMutualIgnore(
   on: boolean,
   config: MatrixBridgeConfig,
 ): Promise<{ a: MatrixIgnoreResult; b: MatrixIgnoreResult }> {
-  requireWebId(a, 'setMatrixMutualIgnore');
-  requireWebId(b, 'setMatrixMutualIgnore');
   if (typeof on !== 'boolean') throw new TypeError('setMatrixMutualIgnore requires on: boolean');
-  const asToken = asTokenFor(config);
-  const [targetA, targetB] = await Promise.all([
-    targetFor(a, config, asToken),
-    targetFor(b, config, asToken),
-  ]);
-  if (targetA.mxid === targetB.mxid) {
-    throw new TypeError('setMatrixMutualIgnore requires two different people');
-  }
-  const kind = on ? 'add' : 'remove';
+  const { source: targetA, target: targetB } = await directedPair(a, b, 'setMatrixMutualIgnore', config);
   const [resultA, resultB] = await Promise.allSettled([
-    serialized(targetA.mxid, () => applyChange(targetA, { kind, mxids: new Set([targetB.mxid]) })),
-    serialized(targetB.mxid, () => applyChange(targetB, { kind, mxids: new Set([targetA.mxid]) })),
+    changeOne(targetA, targetB.mxid, on),
+    changeOne(targetB, targetA.mxid, on),
   ]);
   if (resultA.status === 'rejected') throw resultA.reason;
   if (resultB.status === 'rejected') throw resultB.reason;
@@ -286,8 +313,8 @@ export async function setMatrixMutualIgnore(
  * Privileged server primitive. Make the entries this package manages in the
  * person's ignore list exactly `ignoredWebIds`: add the missing ones, remove
  * the package's entries that are no longer listed, and leave the person's own
- * ignores alone. Call it when a Matrix account is provisioned, with everyone
- * the person is in a mutual ignore with (in either direction).
+ * ignores alone. Call it when a Matrix account is provisioned, with the people
+ * the host decides this person ignores.
  *
  * A person without an account is `no-account`. Throws `MatrixIgnoreError`.
  */

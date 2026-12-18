@@ -305,30 +305,43 @@ Continuwuity answers success when a puppet has no sessions. Other homeservers
 may refuse an appservice user that was never registered (`refused`, with
 `errcode`).
 
-## Mutual ignores
+## Ignores
 
-`setMatrixMutualIgnore(a, b, on, config)` makes two people stop seeing each
-other's events in every room they share. It takes WebIDs, derives their MXIDs
-with the bridge's configured derivation, and, acting as each person through the
-appservice, adds each one to the other's `m.ignored_user_list` (`on: true`) or
-removes those entries (`on: false`).
+`setMatrixIgnore(fromWebId, toWebId, on, config)` makes `from` stop seeing
+`to`'s events in every room they share. It derives MXIDs with the bridge's
+configured derivation and, acting as `from` through the appservice, adds `to`
+to `from`'s `m.ignored_user_list` (`on: true`) or removes that entry
+(`on: false`). Only `from`'s account data is touched.
+`setMatrixMutualIgnore(a, b, on, config)` does it in both directions.
 
 ```ts
 // server-only — same config as ensureMatrixSession, plus ignoredWebIdsFor
 import {
-  setMatrixMutualIgnore,
+  setMatrixIgnore,
   type MatrixBridgeConfig,
 } from '@linked.cm/matrix/backend';
 
 const config: MatrixBridgeConfig = {
   ...bridgeConfig,
-  // Everyone the person is in a mutual ignore with, in either direction.
-  ignoredWebIdsFor: (webId) => blockedEitherWay(webId),
+  // The people this person ignores, by the host's policy.
+  ignoredWebIdsFor: (webId) => peopleIgnoredBy(webId),
 };
 
-await setMatrixMutualIgnore(blockerWebId, blockedWebId, true, config); // block
-await setMatrixMutualIgnore(blockerWebId, blockedWebId, false, config); // unblock
+await setMatrixIgnore(blockerWebId, blockedWebId, true, config); // block
+await setMatrixIgnore(blockerWebId, blockedWebId, false, config); // unblock
 ```
+
+### Choosing directions
+
+The host decides whose lists name whom; `reconcileMatrixIgnores` and
+`ignoredWebIdsFor` are per person and apply whatever it decides.
+
+- **One direction** (the blocker ignores the blocked person): the blocked
+  person's account data holds nothing about it.
+- **Mutual** hides both ways, but the blocked person's own list then names the
+  blocker, and their own client can read it.
+- The relay-room client filter (`hideIgnoredActors`) reads the viewer's own
+  list, so it hides only what that list names, with the same property.
 
 Guarantees:
 
@@ -341,13 +354,13 @@ Guarantees:
 - **Serialized per person** within one process, so concurrent changes for one
   person never lose an entry. A failure halfway never leaves a package entry
   that looks like the person's own; a retry completes it.
-- **No account yet:** that side is skipped (`status: 'no-account'`). With
+- **No account yet:** that person is skipped (`status: 'no-account'`). With
   `ignoredWebIdsFor` on the bridge config, every `ensureMatrixSession`
   reconciles the person's list before returning the session; if that fails, the
   session is refused and the new device removed. Without it, call
   `reconcileMatrixIgnores(webId, ignoredWebIds, config)` after provisioning.
 - Failures throw `MatrixIgnoreError` (`not-configured`, `unreachable`,
-  `refused`). Both sides are attempted before the first failure is thrown.
+  `refused`). `setMatrixMutualIgnore` attempts both sides before throwing.
 
 What the homeserver does (checked against Continuwuity 26.7.1, the `infra/`
 homeserver): an ignored person's events are left out of live sync, initial
@@ -363,9 +376,9 @@ Limits:
   `createMatrixMessaging` or `useMatrixTransport` so the transport also hides
   events whose relay-stamped author is ignored. That filter runs in the client:
   a modified client still receives those events.
-- **Not a secrecy control.** The list is the person's own account data. Their
-  own client can read it, so a determined person can see the entry, and can
-  remove it until the next reconcile.
+- **Not a secrecy control.** The list is the ignoring person's own account
+  data. Their own client can read it, and can remove an entry until the next
+  reconcile.
 - **Unread counts** the server computes still count relayed events from an
   ignored person.
 - Messages already delivered stay in a client's memory until it re-filters

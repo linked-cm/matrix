@@ -35,14 +35,14 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
    */
   recordIdentity?: (webId: string, mxid: string) => Promise<unknown>;
   /**
-   * Account-data type in which `setMatrixMutualIgnore` and
+   * Account-data type in which `setMatrixIgnore`, `setMatrixMutualIgnore` and
    * `reconcileMatrixIgnores` record the `m.ignored_user_list` entries they
    * wrote. Defaults to `cm.linked.managed_ignores`.
    */
   managedIgnoresAccountDataType?: string;
   /**
-   * Everyone this person is in a mutual ignore with, in either direction.
-   * When set, every `ensureMatrixSession` reconciles the person's ignore list
+   * The people this person ignores, as the host decides (the host chooses
+   * whose lists name whom). When set, every `ensureMatrixSession` reconciles the person's ignore list
    * with it (`reconcileMatrixIgnores`) before returning the session, so an
    * ignore set while the person had no account applies once they have one.
    * If that fails, the session is refused and the device just minted is

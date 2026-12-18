@@ -5,6 +5,7 @@ import {
   matrixMxidFor,
   MatrixIgnoreError,
   reconcileMatrixIgnores,
+  setMatrixIgnore,
   setMatrixMutualIgnore,
   type MatrixBridgeConfig,
 } from '../src/backend/index.js';
@@ -107,6 +108,54 @@ beforeEach(async () => {
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+});
+
+describe('setMatrixIgnore (one direction)', () => {
+  it("on and off write only from's account data and never read or change to's", async () => {
+    const hs = fakeHomeserver([A, B]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    hs.set(B, 'm.ignored_user_list', { ignored_users: { [C]: {} } });
+
+    expect(await setMatrixIgnore(ALICE, BOB, true, config)).toEqual({ mxid: A, status: 'updated' });
+    expect(hs.ignored(A)).toEqual([B]);
+    expect(hs.get(A, RECORD)).toEqual({ users: [B] });
+
+    expect(await setMatrixIgnore(ALICE, BOB, false, config)).toEqual({ mxid: A, status: 'updated' });
+    expect(hs.ignored(A)).toEqual([]);
+
+    expect(hs.writes.every((w) => w.mxid === A)).toBe(true);
+    expect(hs.requests.some((r) => r.path.includes(B))).toBe(false);
+    expect(hs.get(B)).toEqual({ ignored_users: { [C]: {} } });
+    expect(hs.get(B, RECORD)).toBeUndefined();
+  });
+
+  it("keeps from's own ignore of the same person, and is idempotent", async () => {
+    const hs = fakeHomeserver([A, B]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    hs.set(A, 'm.ignored_user_list', { ignored_users: { [B]: {} } });
+    expect((await setMatrixIgnore(ALICE, BOB, true, config)).status).toBe('unchanged');
+    expect((await setMatrixIgnore(ALICE, BOB, false, config)).status).toBe('unchanged');
+    expect(hs.ignored(A)).toEqual([B]);
+    expect(hs.writes).toEqual([]);
+  });
+
+  it('is no-account when from has no account, and refuses bad input', async () => {
+    const hs = fakeHomeserver([B]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    expect(await setMatrixIgnore(ALICE, BOB, true, config)).toEqual({ mxid: A, status: 'no-account' });
+    expect(hs.writes).toEqual([]);
+    await expect(setMatrixIgnore(ALICE, ALICE, true, config)).rejects.toThrow(TypeError);
+    await expect(setMatrixIgnore(ALICE, BOB, 1 as unknown as boolean, config)).rejects.toThrow(TypeError);
+  });
+
+  it('control: the mutual convenience still writes both lists', async () => {
+    const hs = fakeHomeserver([A, B]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    await setMatrixMutualIgnore(ALICE, BOB, true, config);
+    expect(new Set(hs.writes.map((w) => w.mxid))).toEqual(new Set([A, B]));
+    expect(hs.ignored(A)).toEqual([B]);
+    expect(hs.ignored(B)).toEqual([A]);
+  });
 });
 
 describe('setMatrixMutualIgnore', () => {
