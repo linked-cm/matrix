@@ -342,7 +342,7 @@ Limits:
 
 ## Relay identities
 
-Opt-in: in relay-locked rooms, `sendAsRelayIdentity` (`/backend`) sends as the author's server-only `@p_r_…` account, so ignore lists (`relayIdentities: true` on the bridge config) hide those events on the homeserver, unread counts included. It needs a `mayJoin` host check and a `recordRelayIdentity` recorder; clients trust its author stamp with `relayIdentityServer`. See [docs/relay-identities.md](docs/relay-identities.md).
+Opt-in: `sendAsRelayIdentity` (`/backend`) sends in relay-locked rooms as the author's server-only relay identity, so ignore lists hide those events on the homeserver. See [docs/relay-identities.md](docs/relay-identities.md).
 
 ## Non-bypassable controls
 

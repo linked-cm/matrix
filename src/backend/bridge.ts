@@ -87,15 +87,15 @@ export async function hs(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    // A hung request must not hold a queue (a person's ignores, a room's levels) forever.
-    signal: AbortSignal.timeout(homeserverTimeout(timeoutMs)),
+    // Opt-in: a hung request must not hold a queue (a room's levels, a person's ignores) forever.
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(homeserverTimeout(timeoutMs)) }),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const json: any = await res.json().catch(() => undefined);
   return { ok: res.ok, status: res.status, json };
 }
 
-/** The default for `MatrixBridgeConfig.homeserverTimeoutMs`. */
+/** The default for `MatrixBridgeConfig.homeserverTimeoutMs` where relay identities are used. */
 export const DEFAULT_HOMESERVER_TIMEOUT_MS = 10_000;
 
 export const homeserverTimeout = (timeoutMs: unknown): number =>
@@ -160,6 +160,16 @@ export class MatrixBridgeError<K extends string> extends Error {
     this.errcode = details.errcode;
   }
 }
+
+/** The message when `relayIdentities` or `sendAsRelayIdentity` has no `recordRelayIdentity`. */
+export const RELAY_RECORDER_REQUIRED = 'relayIdentities needs recordRelayIdentity, so the host can resolve relay identities';
+
+/** True when relay identities are on without the recorder they need. */
+export const missingRelayRecorder = (config: { relayIdentities?: boolean; recordRelayIdentity?: unknown }) =>
+  config.relayIdentities === true && typeof config.recordRelayIdentity !== 'function';
+
+export const accountDataPath = (mxid: string, type: string) =>
+  `/user/${encodeURIComponent(mxid)}/account_data/${encodeURIComponent(type)}`;
 
 /** The appservice token; `notConfigured` builds the caller's own typed error when there is none. */
 export function requireAsToken(

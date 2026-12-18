@@ -68,15 +68,9 @@ function localpartOf(digest: ArrayBuffer): string {
 }
 
 /**
- * Relay identities: a person's second Matrix account, used only by the
- * server to send in moderated rooms on their behalf (see the backend's
- * `sendAsRelayIdentity`). Shape `@p_r_<26 base32>:<server>`: inside the
- * appservice's exclusive `@p_.*` namespace, and never a main id, whose
- * localpart is `p_` followed by base32 only (base32 has no `_`).
- *
- * The digest is domain-separated: the derivation hashes `relay:` + the
- * canonical WebID, and a canonical WebID always starts with `http`, so no
- * main-id input can equal a relay input, in either mode.
+ * Relay identity ids, `@p_r_<26 base32>`: never a main id (base32 has no `_`),
+ * and the hashed `relay:` + WebID never equals a main-id input (which starts
+ * with `http`). See docs/relay-identities.md.
  */
 const RELAY_LOCALPART_PREFIX = 'p_r_';
 const RELAY_DOMAIN = 'relay:';

@@ -14,7 +14,7 @@ import {
 } from './identity.js';
 import type { MatrixEnforcementSession } from '../enforcement.js';
 import { isRelayIdentityLocalpart } from '../mxid.js';
-import { hs } from './bridge.js';
+import { hs, missingRelayRecorder, RELAY_RECORDER_REQUIRED } from './bridge.js';
 import { assertMatrixIdDerivation } from './mxid.js';
 
 /** Enough of an incoming request for the session route. Only `body` is read. */
@@ -212,13 +212,8 @@ export function createMatrixSessionHandler(
   }
   const config = injected ? undefined : bridgeConfigOf(options);
   if (!injected && !config) throw new Error(MISSING_BRIDGE);
-  if (
-    config?.relayIdentities === true &&
-    typeof config.recordRelayIdentity !== 'function'
-  ) {
-    throw new Error(
-      'createMatrixSessionHandler: relayIdentities needs recordRelayIdentity, so the host can resolve relay identities.'
-    );
+  if (config && missingRelayRecorder(config)) {
+    throw new Error(`createMatrixSessionHandler: ${RELAY_RECORDER_REQUIRED}.`);
   }
   // Refuse to start in `keyed` mode without a valid key, whether or not
   // `ensureSession` is injected. An injected wrapper may close over a config

@@ -13,6 +13,7 @@ import { AS_TOKEN, BOT, relayHomeserver, SERVER, type Fault } from './relayFakeH
 
 const ALICE = 'https://alice.example.org/profile/card#me';
 const BOB = 'https://bob.example.org/profile/card#me';
+const CAROL_WEBID = 'https://carol.example.org/profile/card#me';
 const ROOM = '!moderated:chat.example.org';
 const ACTOR = 'cm.linked.actor';
 
@@ -934,18 +935,33 @@ describe('concurrent levels writes are merged key by key', () => {
 describe('retried redactions of older bot-sent posts', () => {
   const redact = (target: string, txnId: string) => ({ ...post(ALICE, A, '', txnId), eventType: 'm.room.redaction', content: { redacts: target } });
 
-  for (const restart of [false, true]) {
-    it(`a redaction whose answer was lost lands once${restart ? ', after a restart' : ''}`, async () => {
-      const { hs, room } = setup();
-      const old = hs.botPost(ROOM, { body: 'old', [ACTOR]: { id: A } });
-      hs.fault(3, 'applied-throw'); // original, whoami, then the redaction lands and its answer is lost
-      await expect(sendAsRelayIdentity(redact(old, 't1'), config, allow)).rejects.toMatchObject({ kind: 'unreachable' });
-      if (restart) resetRelayIdentityCachesForTests();
-      const retry = await sendAsRelayIdentity(redact(old, 't1'), config, allow);
-      expect(retry).toMatchObject({ sender: BOT, via: 'bot-original' });
-      expect(room.events.filter((e) => e.type === 'm.room.redaction')).toEqual([expect.objectContaining({ event_id: retry.eventId })]);
-    });
-  }
+  it('a redaction whose answer was lost lands once, retried in the same process', async () => {
+    const { hs, room } = setup();
+    const old = hs.botPost(ROOM, { body: 'old', [ACTOR]: { id: A } });
+    hs.fault(3, 'applied-throw'); // original, whoami, then the redaction lands and its answer is lost
+    await expect(sendAsRelayIdentity(redact(old, 't1'), config, allow)).rejects.toMatchObject({ kind: 'unreachable' });
+    const retry = await sendAsRelayIdentity(redact(old, 't1'), config, allow);
+    expect(retry).toMatchObject({ sender: BOT, via: 'bot-original' });
+    expect(room.events.filter((e) => e.type === 'm.room.redaction')).toEqual([expect.objectContaining({ event_id: retry.eventId })]);
+  });
+
+  it('after a restart the same retry is not-own-event (the redacted content no longer shows the author), never a second redaction', async () => {
+    const { hs, room } = setup();
+    const old = hs.botPost(ROOM, { body: 'old', [ACTOR]: { id: A } });
+    hs.fault(3, 'applied-throw');
+    await expect(sendAsRelayIdentity(redact(old, 't1'), config, allow)).rejects.toMatchObject({ kind: 'unreachable' });
+    resetRelayIdentityCachesForTests();
+    await expect(sendAsRelayIdentity(redact(old, 't1'), config, allow)).rejects.toMatchObject({ kind: 'not-own-event' });
+    expect(room.events.filter((e) => e.type === 'm.room.redaction')).toHaveLength(1);
+  });
+
+  it("a post the bot already redacted for someone else is not-own-event, not someone else's success", async () => {
+    const { hs, room } = setup();
+    const bobs = hs.botPost(ROOM, { body: 'bob', [ACTOR]: { id: B } });
+    await sendAsRelayIdentity({ ...redact(bobs, 'b1'), webId: BOB }, config, allow);
+    await expect(sendAsRelayIdentity(redact(bobs, 'a1'), config, allow)).rejects.toMatchObject({ kind: 'not-own-event' });
+    expect(room.events.filter((e) => e.type === 'm.room.redaction')).toHaveLength(1);
+  });
 
   it("control: someone else's bot-sent post that is not redacted is still not-own-event", async () => {
     const { hs, room } = setup();
@@ -997,5 +1013,58 @@ describe('levels safety', () => {
     expect(hs.requests).toEqual([]);
     expect((await sendAsRelayIdentity(big(60_000), config, allow)).sender).toBe(RA);
     expect(room.events).toHaveLength(1);
+  });
+});
+
+describe('a txnId is bound to its event', () => {
+  const redact = (target: string, txnId: string) => ({ ...post(ALICE, A, '', txnId), eventType: 'm.room.redaction', content: { redacts: target } });
+
+  it("reusing a txnId for someone else's post is invalid, and their post stays (control: the same event retried)", async () => {
+    const { hs, room } = setup();
+    const mine = hs.botPost(ROOM, { body: 'mine', [ACTOR]: { id: A } });
+    const bobs = hs.botPost(ROOM, { body: 'bob', [ACTOR]: { id: B } });
+    await sendAsRelayIdentity(redact(mine, 'T'), config, allow);
+    await expect(sendAsRelayIdentity(redact(bobs, 'T'), config, allow)).rejects.toMatchObject({ kind: 'invalid' });
+    expect(room.events.find((e) => e.event_id === bobs)!.content).toMatchObject({ body: 'bob' });
+    expect(room.events.filter((e) => e.type === 'm.room.redaction')).toHaveLength(1);
+    expect((await sendAsRelayIdentity(redact(mine, 'T'), config, allow)).via).toBe('bot-original');
+  });
+
+  it('reusing a room-full post txnId for an edit of someone else is invalid', async () => {
+    const users = Object.fromEntries(Array.from({ length: 560 }, (_, i) => [`@p_r_${String(i).padStart(26, 'a')}:${SERVER}`, 50]));
+    const { hs, room } = setup({ users });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect((await sendAsRelayIdentity(post(ALICE, A, 'x', 'T'), config, allow)).via).toBe('bot-room-full');
+    const bobs = hs.botPost(ROOM, { body: 'bob', [ACTOR]: { id: B } });
+    const edit = {
+      ...post(ALICE, A, '* hijack', 'T'),
+      content: { body: '* hijack', 'm.new_content': { body: 'hijack' }, 'm.relates_to': { rel_type: 'm.replace', event_id: bobs }, [ACTOR]: { id: A } },
+    };
+    await expect(sendAsRelayIdentity(edit, config, allow)).rejects.toMatchObject({ kind: 'invalid' });
+    expect(room.events.filter((e) => (e.content as any)['m.relates_to'])).toEqual([]);
+  });
+});
+
+describe('request timeouts are opt-in outside relay identities', () => {
+  it('ignores without homeserverTimeoutMs or relayIdentities send no timeout signal (control: with either, they do)', async () => {
+    const hs = relayHomeserver();
+    vi.stubGlobal('fetch', hs.fetchMock);
+    hs.accounts.add(A);
+    const signals = () => hs.fetchMock.mock.calls.map(([, init]) => (init as RequestInit | undefined)?.signal);
+    const { setMatrixIgnore } = await import('../src/backend/index.js');
+    await setMatrixIgnore(ALICE, BOB, true, { serverName: SERVER, registrationPath: config.registrationPath });
+    expect(signals().every((signal) => signal === undefined)).toBe(true);
+    hs.fetchMock.mockClear();
+    await setMatrixIgnore(ALICE, CAROL_WEBID, true, { serverName: SERVER, registrationPath: config.registrationPath, homeserverTimeoutMs: 5_000 });
+    expect(signals().every((signal) => signal instanceof AbortSignal)).toBe(true);
+    hs.fetchMock.mockClear();
+    await setMatrixIgnore(ALICE, CAROL_WEBID, false, config.recordRelayIdentity ? { ...config, relayIdentities: true } : config);
+    expect(signals().every((signal) => signal instanceof AbortSignal)).toBe(true);
+  });
+
+  it('relay identity calls time out by default', async () => {
+    const { hs } = setup();
+    await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), config, allow);
+    expect(hs.fetchMock.mock.calls.every(([, init]) => (init as RequestInit).signal instanceof AbortSignal)).toBe(true);
   });
 });

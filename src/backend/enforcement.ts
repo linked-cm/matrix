@@ -205,11 +205,7 @@ export function changedEventOf(
  * actor the relay stamped when one of `relayUserIds` sent the event, else the
  * Matrix sender. A stamp on an event a relay did not send is ignored.
  *
- * `relayIdentityServer` (opt-in): also trust the stamp on an event sent by a
- * relay identity (`@p_r_<26 base32>:<relayIdentityServer>`, see
- * `sendAsRelayIdentity`). Only the appservice can act as one, so its stamp is
- * as trustworthy as the bot's. The same shape on any other server is its own
- * author.
+ * `relayIdentityServer`: also trust the stamp from that server's relay identities.
  */
 export function matrixEventActorOf(
   event: { sender?: unknown; content?: unknown },

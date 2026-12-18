@@ -103,14 +103,24 @@ describe('control: without relayIdentities nothing changes', () => {
     expect(hs.get(A, RECORD).target).toEqual(sorted(B, C));
   });
 
-  it('turning the option off later: reconcile and unblock lift the relay identities the package added', async () => {
+  it('turning the option off later keeps the relay identities of people still blocked; an unblock lifts both', async () => {
     const hs = accountDataHomeserver([A]);
     vi.stubGlobal('fetch', hs.fetchMock);
     await reconcileMatrixIgnores(ALICE, [BOB, CAROL], on);
+    await reconcileMatrixIgnores(ALICE, [BOB, CAROL], base);
+    expect(hs.ignored(A)).toEqual(sorted(B, RB, C, RC));
     await setMatrixIgnore(ALICE, CAROL, false, base);
     expect(hs.ignored(A)).toEqual(sorted(B, RB));
-    await reconcileMatrixIgnores(ALICE, [BOB], base);
-    expect(hs.ignored(A)).toEqual([B]);
+    await reconcileMatrixIgnores(ALICE, [], base);
+    expect(hs.ignored(A)).toEqual([]);
+  });
+
+  it('control: a block added with the option off names the main id only', async () => {
+    const hs = accountDataHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    await reconcileMatrixIgnores(ALICE, [BOB], on);
+    await reconcileMatrixIgnores(ALICE, [BOB, CAROL], base);
+    expect(hs.ignored(A)).toEqual(sorted(B, RB, C));
   });
 });
 

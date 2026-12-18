@@ -18,9 +18,9 @@ prefix or the key re-keys every relay identity (see AGENTS.md).
 
 It is registered with `inhibit_login`. If the homeserver issued a login anyway,
 or the account already exists, its devices are signed out before it is used.
-Session, revoke and ignore paths take WebIDs and derive main ids only. If an
-injected bridge hands the session route a relay identity, the route ends that
-login (`/logout` with its token) before refusing it.
+Session and revoke paths take WebIDs and derive main ids only. If an injected
+bridge hands the session route a relay identity, the route ends that login
+(`/logout` with its token) before refusing it.
 
 ## Sending
 
@@ -33,7 +33,7 @@ dispatch: async (event) => {
       roomId: event.roomId,
       eventType: event.eventType,
       content: event.content,
-      txnId: event.transactionId ?? crypto.randomUUID(),
+      txnId: event.transactionId!, // the client's id: a retry must reuse it
       displayName: event.actor.name,
     },
     { ...bridgeConfig, relayIdentities: true, recordRelayIdentity: host.recordRelayIdentity },
@@ -68,9 +68,8 @@ resent, so a person removed while their post is in flight stays out.
 
 Levels: an entry at or below `users_default` is a mute and is never raised.
 An entry above it but below a risen send level is raised. A send level at or
-above `state_default` is refused. Per-type state levels in `events` are not
-checked: the package never sends state as a relay identity, and nothing else
-can act as one.
+above the lowest of `state_default`, the power-levels level, `redact`, `kick`
+and `ban` is refused.
 
 Edits and redactions go as the original's sender: the person's relay identity,
 or the bot for older bot-sent events whose stamp names the caller
@@ -80,10 +79,12 @@ The author stamp must name the caller: their WebID or their main id.
 
 ## Retries
 
-A retry with the same `txnId` keeps the sender chosen first, and the homeserver
-deduplicates masqueraded sends per sender, so it lands once. Redactions are not
+A `txnId` is bound to its event: reusing it for another event is `invalid`. A
+retry keeps the sender chosen first, and the homeserver deduplicates
+masqueraded sends per sender, so it lands once. Redactions are not
 deduplicated, so a redaction first checks whether its target is already
-redacted. Every request times out after `homeserverTimeoutMs` (default 10 s).
+redacted. Relay-identity requests time out after `homeserverTimeoutMs`
+(default 10 s); main-account calls time out only when it is set.
 
 ## Leaving a room
 
@@ -118,11 +119,11 @@ given `relayIdentityServer` (`createMatrixMessaging`, `useMatrixTransport`,
   unread.
 - Caches, ordering and retry memory are per process; run the relay from one
   process. After a restart, or 10,000 sends later, a retry of a post whose
-  answer was lost may go by the other sender and land twice.
-- Levels written by others are merged back only from what the package's own
-  writes replaced (`prev_content`). A write landing after its read-back is
-  never at risk; one landing during a burst of more than three writes is
-  logged.
+  answer was lost may go by the other sender and land twice, and a retried
+  redaction of an older bot-sent post that already landed is `not-own-event`
+  (the redacted content no longer shows its author).
+- After three writes that each replaced another, the call fails `refused`;
+  levels lost in a colliding write-back are logged.
 - In `keyed` mode only the server knows relay identities, so a person's own
   client-side `ignoreAuthor` names the main id only.
 - `relayIdentityServer` is safe only while the appservice namespace `@p_.*` is

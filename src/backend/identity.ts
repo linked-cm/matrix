@@ -64,13 +64,7 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
    * sessions are minted exactly as before.
    */
   ignoredWebIdsFor?: (webId: string) => Iterable<string> | Promise<Iterable<string>>;
-  /**
-   * Relay identities (opt-in). When `true`, every ignore entry the package
-   * writes for a counterpart (`setMatrixIgnore`, `reconcileMatrixIgnores`,
-   * `ignoredWebIdsFor` at mint) names both their main id and their relay
-   * identity (`relayMxidFor`), so the homeserver also drops what the relay
-   * sent as them. Unset: ignore lists name main ids only, exactly as before.
-   */
+  /** Ignore lists also name each counterpart's relay identity (see docs/relay-identities.md). */
   relayIdentities?: boolean;
   /**
    * Required with `relayIdentities` and by `sendAsRelayIdentity`: record a
@@ -79,14 +73,22 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
    * its main id replaced. Unlike `recordIdentity` it is fatal: a relay
    * identity the host cannot resolve would be an unknown member in its rooms
    * (and lose the host's membership and age rules), so nothing is sent.
-   * Called once per relay identity per process, possibly again after a
-   * restart or a concurrent first post: it must be idempotent.
+   * It must be idempotent: it can run again after a restart or for a
+   * concurrent first post.
    */
   recordRelayIdentity?: (webId: string, relayMxid: string) => Promise<unknown>;
-  /** Milliseconds before a homeserver request counts as unreachable. Default 10000. */
+  /**
+   * Milliseconds before a homeserver request counts as unreachable. Applies
+   * to every call when set; unset, only relay-identity calls (and ignores
+   * with `relayIdentities`) time out, after 10000.
+   */
   homeserverTimeoutMs?: number;
 }
 
+
+/** A request signal only when the host set `homeserverTimeoutMs`: main-account calls are unchanged otherwise. */
+const timeoutSignal = (config: MatrixBridgeConfig) =>
+  config.homeserverTimeoutMs === undefined ? {} : { signal: AbortSignal.timeout(homeserverTimeout(config.homeserverTimeoutMs)) };
 
 /** What BROWSERS should dial: the public domain when fronted by Caddy
  *  (staging/prod), else the loopback that local dev genuinely exposes. */
@@ -187,7 +189,7 @@ async function mintSession(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${accessToken}`,
       },
-      signal: AbortSignal.timeout(homeserverTimeout(config.homeserverTimeoutMs)),
+      ...timeoutSignal(config),
       body: JSON.stringify({ webId }),
     },
   ).catch(() => {});
@@ -203,7 +205,7 @@ async function mintSession(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${accessToken}`,
         },
-        signal: AbortSignal.timeout(homeserverTimeout(config.homeserverTimeoutMs)),
+        ...timeoutSignal(config),
         body: JSON.stringify({ displayname: displayName.trim() }),
       },
     ).catch(() => {});

@@ -6,11 +6,15 @@
  */
 import { canonicalWebId } from '../mxid.js';
 import {
+  accountDataPath,
   bridgeTarget,
+  DEFAULT_HOMESERVER_TIMEOUT_MS,
   homeserverCaller,
   type HsResult,
   isRecord,
   MatrixBridgeError,
+  missingRelayRecorder,
+  RELAY_RECORDER_REQUIRED,
   serialized as inQueue,
 } from './bridge.js';
 import type { MatrixBridgeConfig } from './identity.js';
@@ -81,12 +85,11 @@ async function accountExists(target: Target): Promise<boolean> {
   throw refused('account lookup', result);
 }
 
-const accountDataPath = (target: Target, type: string) =>
-  `/user/${encodeURIComponent(target.mxid)}/account_data/${encodeURIComponent(type)}`;
+const dataPath = (target: Target, type: string) => accountDataPath(target.mxid, type);
 
 /** One account-data event, read as the person: absent is `{}`; anything unparseable refuses. */
 async function readAccountData(target: Target, type: string): Promise<Record<string, unknown>> {
-  const result = await call(`read ${type}`, 'GET', accountDataPath(target, type), target);
+  const result = await call(`read ${type}`, 'GET', dataPath(target, type), target);
   if (result.ok) {
     if (!isRecord(result.json)) throw refused(`unparseable ${type}`, result);
     return result.json;
@@ -96,7 +99,7 @@ async function readAccountData(target: Target, type: string): Promise<Record<str
 }
 
 async function writeAccountData(target: Target, type: string, content: Record<string, unknown>): Promise<void> {
-  const result = await call(`write ${type}`, 'PUT', accountDataPath(target, type), target, true, content);
+  const result = await call(`write ${type}`, 'PUT', dataPath(target, type), target, true, content);
   if (!result.ok) throw refused(`write ${type}`, result);
 }
 
@@ -263,9 +266,7 @@ function otherWebId(webId: unknown): string {
 
 /** With `relayIdentities`, the host must be able to resolve relay identities back to people. */
 function assertRelayRecording(config: MatrixBridgeConfig): void {
-  if (config.relayIdentities === true && typeof config.recordRelayIdentity !== 'function') {
-    throw new MatrixIgnoreError('not-configured', 'Matrix ignore failed: relayIdentities needs recordRelayIdentity');
-  }
+  if (missingRelayRecorder(config)) throw new MatrixIgnoreError('not-configured', `Matrix ignore failed: ${RELAY_RECORDER_REQUIRED}`);
 }
 
 async function targetFor(webId: string, config: MatrixBridgeConfig): Promise<Target> {
@@ -274,7 +275,8 @@ async function targetFor(webId: string, config: MatrixBridgeConfig): Promise<Tar
     asToken,
     mxid,
     recordType: config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA,
-    timeoutMs: config.homeserverTimeoutMs,
+    // Opt-in: as before unless the host sets a timeout or turns relay identities on.
+    timeoutMs: config.homeserverTimeoutMs ?? (config.relayIdentities === true ? DEFAULT_HOMESERVER_TIMEOUT_MS : undefined),
   };
 }
 
@@ -345,18 +347,19 @@ function reconcile(
       const others = typeof source === 'function' ? webIdsOf(await source(), person) : source;
       const target = await targetFor(person, config);
       if (probeAccount && !(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
-      const wanted = new Set(
-        (
-          await Promise.all(
-            [...others].map(async (other) =>
-              config.relayIdentities === true
-                ? [await matrixMxidFor(other, config), await relayMxidFor(other, config)]
-                : [await matrixMxidFor(other, config)],
-            ),
-          )
-        ).flat(),
+      const ids = await Promise.all(
+        [...others].map(async (other) => ({ main: await matrixMxidFor(other, config), relay: await relayMxidFor(other, config) })),
       );
-      return applyChange(target, () => wanted);
+      // With the option off, a relay identity already named for someone still blocked stays named:
+      // turning the option off never brings back what a block hid.
+      return applyChange(target, (stored) => {
+        const wanted = new Set<string>();
+        for (const { main, relay } of ids) {
+          wanted.add(main);
+          if (config.relayIdentities === true || stored.has(relay)) wanted.add(relay);
+        }
+        return wanted;
+      });
     });
   } catch (error) {
     return Promise.reject(error);

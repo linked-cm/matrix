@@ -82,14 +82,7 @@ export interface MatrixMessagingOptions {
    * MXIDs from the host (keyed hosts have none in the browser).
    */
   hideIgnoredActors?: boolean;
-  /**
-   * Relay identities (opt-in): the homeserver whose relay identities
-   * (`@p_r_<26 base32>:<server>`) the host's relay sends as. Their events'
-   * stamped author is trusted exactly as the bots' are, so `mine`, names,
-   * edits and ignore filtering use the stamped author. A relay-identity
-   * look-alike on any other server, and every other sender, is its own
-   * author, as before. Unset: only `botUserIds` stamps are trusted.
-   */
+  /** Trust the author stamp from this server's relay identities, as from `botUserIds`. */
   relayIdentityServer?: string;
 }
 
