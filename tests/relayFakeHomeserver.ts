@@ -130,6 +130,12 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
         room.members.set(body.user_id, 'invite');
         return json(200, {});
       }
+      if (rest === 'kick' && method === 'POST') {
+        const now = room.members.get(body.user_id);
+        if (actor !== BOT || (now !== 'join' && now !== 'invite')) return json(403, { errcode: 'M_FORBIDDEN' });
+        room.members.set(body.user_id, 'leave');
+        return json(200, {});
+      }
       if (rest === 'join' && method === 'POST') {
         const now = room.members.get(actor);
         if (now !== 'invite' && now !== 'join') return json(403, { errcode: 'M_FORBIDDEN' });

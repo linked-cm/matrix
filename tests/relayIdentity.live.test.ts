@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { matrixMxidFor, relayMxidFor, sendAsRelayIdentity, type MatrixBridgeConfig } from '../src/backend/index.js';
+import {
+  matrixMxidFor,
+  relayMxidFor,
+  removeRelayIdentityFromRoom,
+  sendAsRelayIdentity,
+  type MatrixBridgeConfig,
+} from '../src/backend/index.js';
 import { resetRelayIdentityCachesForTests } from '../src/backend/relay.js';
 
 /**
@@ -205,6 +211,25 @@ describe.skipIf(!LIVE)('relay identities on the local homeserver', () => {
     // The relay identity never got a device.
     const devices = await call('GET', '/devices', undefined, RA);
     expect(devices.json.devices ?? []).toEqual([]);
+  });
+
+  it('removal kicks the relay identity and drops its entry; a refusing mayJoin then keeps it out', async () => {
+    expect(await removeRelayIdentityFromRoom(POSTER, roomId, config, { reason: 'p_zz live check' })).toEqual({
+      relayMxid: RA,
+      kicked: true,
+      levelRemoved: true,
+    });
+    expect((await call('GET', `${roomPath()}/state/m.room.member/${encodeURIComponent(RA)}`)).json?.membership).toBe('leave');
+    expect((await call('GET', `${roomPath()}/state/m.room.power_levels/`)).json.users).toEqual({});
+    expect(await removeRelayIdentityFromRoom(POSTER, roomId, config)).toEqual({ relayMxid: RA, kicked: false, levelRemoved: false });
+    await expect(
+      sendAsRelayIdentity(
+        { webId: POSTER, roomId, eventType: 'm.room.message', content: { msgtype: 'm.text', body: 'refused', [ACTOR]: { id: A } }, txnId: `zz-live-refused-${Date.now()}` },
+        config,
+        { mayJoin: async () => false },
+      ),
+    ).rejects.toMatchObject({ kind: 'forbidden', step: 'invite' });
+    expect((await call('GET', `${roomPath()}/state/m.room.member/${encodeURIComponent(RA)}`)).json?.membership).toBe('leave');
   });
 
   it('control: a person at level 0 cannot post in the room directly', async () => {

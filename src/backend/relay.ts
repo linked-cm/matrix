@@ -45,6 +45,7 @@ export type MatrixRelayIdentityErrorKind =
 
 /** The network step a `MatrixRelayIdentityError` came from. */
 export type MatrixRelayIdentityStep =
+  | 'kick'
   | 'whoami'
   | 'original'
   | 'register'
@@ -94,6 +95,13 @@ export interface MatrixRelayIdentitySend {
   displayName?: string;
 }
 
+/** What `mayJoin` is asked about. */
+export interface MatrixRelayIdentityJoinContext {
+  webId: string;
+  roomId: string;
+  relayMxid: string;
+}
+
 /** Room facts the host knows. */
 export interface MatrixRelayIdentityOptions {
   /**
@@ -103,6 +111,16 @@ export interface MatrixRelayIdentityOptions {
    * state levels in `events` are not checked.)
    */
   sendLevel?: number;
+  /**
+   * Host membership check, asked before the relay identity is invited or
+   * joined to the room: on a first post, again immediately before the invite,
+   * and after a send refused (403) on a relay identity that was ready, before
+   * anything is resent. Anything but `true`, or a throw, is `forbidden` (step
+   * `invite`): nothing is invited, joined or sent. Hosts with membership or
+   * safeguarding rules must pass it; without it the package invites the
+   * relay identity whenever it needs to.
+   */
+  mayJoin?: (context: MatrixRelayIdentityJoinContext) => boolean | Promise<boolean>;
   /** The relay's author stamp field. Defaults to `cm.linked.actor`. */
   actorContentField?: string;
 }
@@ -189,7 +207,7 @@ const displayNames = new Map<string, string>();
 // Relay identities known joined with a sufficient level, per room: `${room}\n${ra}`.
 const ready = new Map<string, true>();
 // One ensure per room and identity at a time; one power-levels write per room at a time.
-const ensuring = new Map<string, Promise<void>>();
+const ensuring = new Map<string, Promise<unknown>>();
 const levelQueues = new Map<string, Promise<unknown>>();
 // Per transaction: the path chosen before the send, the finished result, and the call in flight.
 type Path = MatrixRelayIdentitySendResult['via'];
@@ -438,16 +456,43 @@ async function ensureDisplayName(asToken: string, ra: string, displayName: strin
   else console.warn('[matrix:relay] could not set a relay identity display name:', result.status);
 }
 
-async function ensureJoined(asToken: string, roomId: string, ra: string): Promise<void> {
+type Membership = 'join' | 'invite' | 'leave' | 'ban' | 'knock' | undefined;
+
+async function membershipOf(asToken: string, roomId: string, ra: string): Promise<Membership> {
   const member = await call('membership', 'GET', `/rooms/${enc(roomId)}/state/m.room.member/${enc(ra)}`, asToken);
-  let membership: unknown;
-  if (member.ok) membership = isRecord(member.json) ? member.json.membership : undefined;
-  else if (member.status === 404 && member.json?.errcode === 'M_NOT_FOUND') membership = undefined;
-  else throw refused('membership', member);
-  if (membership === 'join') return;
-  if (membership === 'ban') {
-    throw new MatrixRelayIdentityError('forbidden', 'Matrix relay identity: banned from this room', { step: 'membership' });
+  if (member.ok) {
+    const membership = isRecord(member.json) ? member.json.membership : undefined;
+    return typeof membership === 'string' ? (membership as Membership) : undefined;
   }
+  if (member.status === 404 && member.json?.errcode === 'M_NOT_FOUND') return undefined;
+  throw refused('membership', member);
+}
+
+/** The host's `mayJoin`; no hook allows, as before it existed. */
+async function askMayJoin(options: MatrixRelayIdentityOptions, context: MatrixRelayIdentityJoinContext): Promise<void> {
+  if (options.mayJoin === undefined) return;
+  let allowed: unknown;
+  try {
+    allowed = await options.mayJoin({ ...context });
+  } catch (cause) {
+    throw new MatrixRelayIdentityError('forbidden', 'Matrix relay identity: the host membership check failed', {
+      step: 'invite',
+      cause,
+    });
+  }
+  if (allowed !== true) throw forbidden('the host does not allow it in this room', 'invite');
+}
+
+/** Invite (unless invited) and join; the host is asked immediately before. */
+async function inviteAndJoin(
+  asToken: string,
+  roomId: string,
+  ra: string,
+  membership: Membership,
+  options: MatrixRelayIdentityOptions,
+  context: MatrixRelayIdentityJoinContext,
+): Promise<void> {
+  await askMayJoin(options, context);
   if (membership !== 'invite') {
     const invite = await call('invite', 'POST', `/rooms/${enc(roomId)}/invite`, asToken, undefined, { user_id: ra });
     if (!invite.ok) throw refused('invite', invite);
@@ -456,9 +501,26 @@ async function ensureJoined(asToken: string, roomId: string, ra: string): Promis
   if (!join.ok) throw refused('join', join);
 }
 
-/** Register, level, membership: `full` when the room's levels have no room. */
+/** One ensure or removal per room and identity at a time; a later one waits for the running one. */
+async function exclusive<T>(key: string, task: () => Promise<T>): Promise<T> {
+  for (;;) {
+    const running = ensuring.get(key);
+    if (!running) break;
+    await running.catch(() => undefined);
+  }
+  const run = task();
+  ensuring.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (ensuring.get(key) === run) ensuring.delete(key);
+  }
+}
+
+/** Register, membership, level, join: `full` when the room's levels have no room. */
 async function ensureRelayIdentity(
   asToken: string,
+  webId: string,
   roomId: string,
   ra: string,
   localpart: string,
@@ -470,27 +532,27 @@ async function ensureRelayIdentity(
   const key = `${roomId}\n${ra}`;
   await ensureRegistered(asToken, ra, localpart);
   await ensureDisplayName(asToken, ra, displayName);
-  // One ensure per room and identity at a time; a concurrent call waits for it and checks again.
   for (;;) {
     const running = ensuring.get(key);
     if (!running) break;
     await running.catch(() => undefined);
   }
   if (ready.has(key)) return 'ready';
-  let outcome: 'ready' | 'full' = 'ready';
-  const run = (async () => {
-    outcome = await ensureLevel(asToken, roomId, ra, eventType, options, limit);
-    if (outcome === 'full') return;
-    await ensureJoined(asToken, roomId, ra);
+  return exclusive(key, async () => {
+    if (ready.has(key)) return 'ready';
+    const context = { webId, roomId, relayMxid: ra };
+    const membership = await membershipOf(asToken, roomId, ra);
+    if (membership === 'ban') {
+      throw new MatrixRelayIdentityError('forbidden', 'Matrix relay identity: banned from this room', { step: 'membership' });
+    }
+    // Asked before the levels write too, so a refusal leaves no entry behind.
+    if (membership !== 'join') await askMayJoin(options, context);
+    const outcome = await ensureLevel(asToken, roomId, ra, eventType, options, limit);
+    if (outcome === 'full') return outcome;
+    if (membership !== 'join') await inviteAndJoin(asToken, roomId, ra, membership, options, context);
     remember(ready, key, true);
-  })();
-  ensuring.set(key, run);
-  try {
-    await run;
-  } finally {
-    if (ensuring.get(key) === run) ensuring.delete(key);
-  }
-  return outcome;
+    return outcome;
+  });
 }
 
 async function deliver(
@@ -538,6 +600,7 @@ function validate(input: MatrixRelayIdentitySend, options: MatrixRelayIdentityOp
   if (options.actorContentField !== undefined && (typeof options.actorContentField !== 'string' || !options.actorContentField)) {
     throw invalid('actorContentField must be a string');
   }
+  if (options.mayJoin !== undefined && typeof options.mayJoin !== 'function') throw invalid('mayJoin must be a function');
   const limit = config.relayIdentityUsersLimitBytes ?? DEFAULT_USERS_LIMIT_BYTES;
   if (!isLevel(limit) || limit <= 0) throw invalid('relayIdentityUsersLimitBytes must be a positive integer');
   if (typeof config.serverName !== 'string' || !config.serverName) throw invalid('config.serverName is required');
@@ -644,7 +707,7 @@ export function sendAsRelayIdentity(
       }
       if (path !== 'bot-room-full' && path !== 'bot-original') {
         const state = await ensureRelayIdentity(
-          asToken, input.roomId, ra, localpart, input.eventType, options, checked.limit, input.displayName,
+          asToken, checked.webId, input.roomId, ra, localpart, input.eventType, options, checked.limit, input.displayName,
         );
         if (state === 'full') {
           // A relay-identity send already attempted, or an edit or redaction of
@@ -675,10 +738,12 @@ export function sendAsRelayIdentity(
         eventId = await deliver(asToken, input, checked.target, path === 'relay-identity' ? ra : undefined, localpart);
       } catch (error) {
         if (path !== 'relay-identity' || !(error instanceof MatrixRelayIdentityError) || error.kind !== 'forbidden') throw error;
-        // The identity lost its level or membership since it was cached: ensure again, then resend as it.
+        // The identity lost its level or membership since it was cached (the person may have been
+        // removed): the host is asked again before anything is re-joined or resent.
         ready.delete(`${input.roomId}\n${ra}`);
+        await askMayJoin(options, { webId: checked.webId, roomId: input.roomId, relayMxid: ra });
         const state = await ensureRelayIdentity(
-          asToken, input.roomId, ra, localpart, input.eventType, options, checked.limit, undefined,
+          asToken, checked.webId, input.roomId, ra, localpart, input.eventType, options, checked.limit, undefined,
         );
         if (state === 'full') throw error;
         eventId = await deliver(asToken, input, checked.target, ra, localpart);
@@ -695,6 +760,114 @@ export function sendAsRelayIdentity(
     }
   };
   return run();
+}
+
+/** What `removeRelayIdentityFromRoom` did. */
+export interface MatrixRelayIdentityRemoval {
+  relayMxid: string;
+  /** The relay identity was joined or invited, and was kicked. */
+  kicked: boolean;
+  /** Its power-levels entry was there, and was dropped. */
+  levelRemoved: boolean;
+}
+
+/** Drop the relay identity's `users` entry, with the add's read-back of what the write replaced. */
+function dropLevel(asToken: string, roomId: string, ra: string): Promise<boolean> {
+  return inRoomQueue(roomId, async () => {
+    const path = `/rooms/${enc(roomId)}/state/${POWER_LEVELS}/`;
+    const read = await call('levels-read', 'GET', path, asToken);
+    if (!read.ok) throw refused('levels-read', read);
+    let base = parseLevels(read.json, read);
+    let expected: unknown = read.json;
+    let removed = false;
+    for (let attempt = 1; ; attempt++) {
+      if (attempt === 1 && !own(base.users, ra)) return false;
+      const users = { ...base.users };
+      if (own(users, ra)) removed = true;
+      delete users[ra];
+      const content = { ...base.content, users };
+      const write = await call('levels-write', 'PUT', path, asToken, undefined, content);
+      const eventId = write.json?.event_id;
+      if (!write.ok || typeof eventId !== 'string') throw refused('levels-write', write);
+      const written = await call('levels-write', 'GET', `/rooms/${enc(roomId)}/event/${enc(eventId)}`, asToken);
+      if (!written.ok) throw refused('levels-write', written);
+      const replaced = written.json?.unsigned?.prev_content;
+      if (!isRecord(replaced)) {
+        console.warn('[matrix:relay] the homeserver did not say which power levels a write replaced; not verified');
+        return removed;
+      }
+      if (canonical(replaced) === canonical(expected)) return removed;
+      if (attempt >= MAX_LEVEL_WRITES) {
+        throw new MatrixRelayIdentityError('refused', 'Matrix relay identity: the room power levels kept changing', {
+          step: 'levels-write',
+        });
+      }
+      // A write landed in between and ours replaced it: put it back, without the entry.
+      base = parseLevels(replaced, written);
+      expected = content;
+    }
+  });
+}
+
+/**
+ * Privileged server primitive. Take a person's relay identity out of a room
+ * when the person leaves it or is removed: kick it if it is joined or invited
+ * (a ban is left as it is), then drop its power-levels entry by
+ * read-modify-write (one write per room at a time, with the same read-back
+ * as the add). Idempotent: a relay identity that is not in the room and has
+ * no entry is success. Waits for a send that is joining it in this room.
+ * After it, a post re-joins the relay identity only if `mayJoin` allows.
+ * Throws `MatrixRelayIdentityError`.
+ */
+export async function removeRelayIdentityFromRoom(
+  webId: string,
+  roomId: string,
+  config: MatrixBridgeConfig,
+  options: { reason?: string } = {},
+): Promise<MatrixRelayIdentityRemoval> {
+  let canonicalId: string;
+  try {
+    if (typeof webId !== 'string') throw new TypeError('not a string');
+    canonicalId = canonicalWebId(webId);
+  } catch (cause) {
+    throw invalid('webId is not a WebID', cause);
+  }
+  if (typeof roomId !== 'string' || !roomId.startsWith('!') || roomId.length > 512) throw invalid('roomId is not a room id');
+  if (typeof config?.serverName !== 'string' || !config.serverName) throw invalid('config.serverName is required');
+  if (!isRecord(options) || (options.reason !== undefined && typeof options.reason !== 'string')) {
+    throw invalid('reason must be a string');
+  }
+  const registrationPath = config.registrationPath ?? DEFAULT_REGISTRATION_PATH;
+  const asToken = matrixAsToken(registrationPath);
+  if (!asToken) {
+    throw new MatrixRelayIdentityError(
+      'not-configured',
+      `Matrix bridge is not configured (no as_token in env or ${registrationPath}) — run the bootstrap script.`,
+    );
+  }
+  const ra = `@${await relayLocalpartFor(canonicalId, config)}:${config.serverName}`;
+  if (!isRelayIdentityMxid(ra, config.serverName)) throw invalid('the relay identity id has an unexpected shape');
+  const key = `${roomId}\n${ra}`;
+  return exclusive(key, async () => {
+    ready.delete(key);
+    let kicked = false;
+    const membership = await membershipOf(asToken, roomId, ra);
+    if (membership === 'join' || membership === 'invite' || membership === 'knock') {
+      const kick = await call('kick', 'POST', `/rooms/${enc(roomId)}/kick`, asToken, undefined, {
+        user_id: ra,
+        ...(options.reason ? { reason: options.reason } : {}),
+      });
+      if (kick.ok) kicked = true;
+      else {
+        // Gone meanwhile is success; anything else is an error.
+        const now = await membershipOf(asToken, roomId, ra);
+        if (now === 'join' || now === 'invite' || now === 'knock') throw refused('kick', kick);
+      }
+    }
+    const levelRemoved = await dropLevel(asToken, roomId, ra);
+    ready.delete(key);
+    return { relayMxid: ra, kicked, levelRemoved };
+  });
 }
 
 /** @internal Tests only: forget this process's caches. */

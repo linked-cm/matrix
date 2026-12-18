@@ -205,7 +205,7 @@ describe('input', () => {
 });
 
 describe('failure sweep: every network step of a first post, every fault', () => {
-  // register, displayname, levels read, levels write, levels write read-back, membership read, invite, join, send.
+  // register, displayname, membership read, levels read, levels write, levels write read-back, invite, join, send.
   const STEPS = 9;
   const faults: Fault[] = ['500', 'throw', 'applied-500', 'applied-throw'];
   for (const restart of [false, true]) {
@@ -244,10 +244,10 @@ describe('failure sweep: every network step of a first post, every fault', () =>
     expect(hs.requests.map((r) => `${r.method} ${r.path.replace(ROOM, 'ROOM').replace(RA, 'RA').replace(/\/[^/]+$/, '/…')}`)).toEqual([
       'POST /…',
       'PUT /profile/RA/…',
+      'GET /rooms/ROOM/state/m.room.member/…',
       'GET /rooms/ROOM/state/m.room.power_levels/',
       'PUT /rooms/ROOM/state/m.room.power_levels/',
       'GET /rooms/ROOM/event/…',
-      'GET /rooms/ROOM/state/m.room.member/…',
       'POST /rooms/ROOM/…',
       'POST /rooms/ROOM/…',
       'PUT /rooms/ROOM/send/m.room.message/…',
@@ -638,7 +638,7 @@ describe('red-team findings', () => {
     const users = Object.fromEntries(Array.from({ length: 560 }, (_, i) => [`@p_r_${String(i).padStart(26, 'a')}:${SERVER}`, 50]));
     const { hs, room } = setup({ users });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    hs.fault(4, 'applied-throw'); // register, levels-read, whoami, then the bot's send lands and its answer is lost
+    hs.fault(5, 'applied-throw'); // register, membership, levels-read, whoami, then the bot's send lands and its answer is lost
     await expect(sendAsRelayIdentity(post(ALICE, A, 'a', 't1'), config)).rejects.toMatchObject({ kind: 'unreachable', step: 'send' });
     resetRelayIdentityCachesForTests();
     expect((await sendAsRelayIdentity(post(ALICE, A, 'a', 't1'), config)).via).toBe('bot-room-full');

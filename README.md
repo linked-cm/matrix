@@ -378,14 +378,38 @@ dispatch: async (event) => {
       displayName: event.actor.name,
     },
     config,
-    { sendLevel: 50 }, // optional; defaults to the room's events_default
+    {
+      sendLevel: 50, // optional; defaults to the room's events_default
+      // Required for hosts with membership or safeguarding rules: asked before
+      // the relay identity is ever invited or joined.
+      mayJoin: ({ webId, roomId }) => host.mayPostIn(webId, roomId),
+    },
   );
   return { eventId };
 },
+
+// When the person leaves a room or is removed from it:
+await removeRelayIdentityFromRoom(webId, roomId, config, { reason: 'left' });
 ```
 
 - `relayMxidFor(webId, config): Promise<string>`: the person's relay identity.
 - `isRelayIdentityMxid(mxid, serverName): boolean`: the exact shape on that server.
+- `mayJoin({ webId, roomId, relayMxid }) => boolean | Promise<boolean>` (option
+  of `sendAsRelayIdentity`): the host's membership check. It is asked before
+  the levels write and again immediately before the invite and join on a first
+  post, and after a send refused (403) on a relay identity that was ready,
+  before anything is re-joined or resent. Anything but `true`, or a throw, is
+  `forbidden` at step `invite`: nothing is invited, joined or sent. Without
+  it the package invites the relay identity whenever it needs to (a kicked
+  one comes back on the next post), so a host whose rooms have membership,
+  age or safeguarding rules must pass it.
+- `removeRelayIdentityFromRoom(webId, roomId, config, { reason? })` returns
+  `{ relayMxid, kicked, levelRemoved }`. Call it when the person leaves a room
+  or is removed. It kicks the relay identity if it is joined or invited (a ban
+  stays), then drops its power-levels entry by read-modify-write with the same
+  per-room serialization and read-back as the add. Idempotent: not in the room
+  and no entry is success. It waits for a send that is joining the same relay
+  identity in that room.
 - `sendAsRelayIdentity(input, config, options?)` returns
   `{ eventId, sender, via: 'relay-identity' | 'bot-room-full' | 'bot-original' }`.
   On a person's first post in a room it registers the relay identity (an
@@ -401,8 +425,8 @@ dispatch: async (event) => {
   back alone when it mutes or locks out the relay identity (up to three
   writes, then `refused`).
 - An entry at or below `users_default` is a mute and is never raised; an entry
-  above it but below the send level (the send level rose) is raised. A kicked
-  relay identity is invited again on its next post; ban it to keep it out.
+  above it but below the send level (the send level rose) is raised. Without
+  `mayJoin`, a kicked relay identity is invited again on its next post.
 - Edits (`m.replace`) and redactions (`eventType: 'm.room.redaction'`,
   `content.redacts`) go as the original's sender: this person's relay identity,
   or the bot for older bot-sent history (`bot-original`). Any other original,

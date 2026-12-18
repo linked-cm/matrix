@@ -34,8 +34,11 @@ export { isRelayIdentityMxid } from '../mxid.js';
 
 export {
   MatrixRelayIdentityError,
+  removeRelayIdentityFromRoom,
   sendAsRelayIdentity,
   type MatrixRelayIdentityErrorKind,
+  type MatrixRelayIdentityJoinContext,
+  type MatrixRelayIdentityRemoval,
   type MatrixRelayIdentityOptions,
   type MatrixRelayIdentitySend,
   type MatrixRelayIdentitySendResult,
