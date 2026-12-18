@@ -103,6 +103,9 @@ function fakeHomeserver(registered: string[], options: { delay?: boolean } = {})
     fault(nth: number, kind: Fault) {
       fault = { at: requests.length + nth, kind };
     },
+    clearFault() {
+      fault = undefined;
+    },
     intercept(fn: Interceptor) {
       interceptors.push(fn);
     },
@@ -174,6 +177,8 @@ describe('setMatrixIgnore', () => {
     vi.stubGlobal('fetch', hs.fetchMock);
     hs.set(A, LIST, { ignored_users: { [C]: { note: 'mine' }, [B]: {} }, 'org.example.other': 1 });
 
+    await setMatrixIgnore(ALICE, BOB, true, config); // the host's target changes; the list does not
+    expect(hs.writes.filter((w) => w.type === LIST)).toEqual([]);
     expect((await setMatrixIgnore(ALICE, BOB, true, config)).status).toBe('unchanged');
     expect((await setMatrixIgnore(ALICE, DAVE, true, config)).status).toBe('updated');
     await setMatrixIgnore(ALICE, BOB, false, config);
@@ -303,7 +308,7 @@ describe('ownership: a claim stays until its removal is confirmed', () => {
       expect(hs.ignored(A)).toEqual([B]);
       expect(await lift()).toEqual({ mxid: A, status: 'updated' });
       expect(hs.ignored(A)).toEqual([]);
-      expect(hs.get(A, RECORD)).toEqual({ users: [], own: [] });
+      expect(hs.get(A, RECORD)).toEqual({ target: [], users: [], own: [] });
     }
   });
 
@@ -311,11 +316,11 @@ describe('ownership: a claim stays until its removal is confirmed', () => {
     const hs = fakeHomeserver([A]);
     vi.stubGlobal('fetch', hs.fetchMock);
     await setMatrixIgnore(ALICE, BOB, true, config);
-    hs.failNth(isRecordPut(A), 1);
+    hs.failNth(isRecordPut(A), 2); // the write after the list's
     await expect(setMatrixIgnore(ALICE, BOB, false, config)).rejects.toMatchObject({ kind: 'refused' });
     expect(hs.ignored(A)).toEqual([]);
     expect(await setMatrixIgnore(ALICE, BOB, false, config)).toEqual({ mxid: A, status: 'updated' });
-    expect(hs.get(A, RECORD)).toEqual({ users: [], own: [] });
+    expect(hs.get(A, RECORD)).toEqual({ target: [], users: [], own: [] });
   });
 
   it('documented trade-off: the person ignoring the same counterpart while the package holds it loses it at unblock', async () => {
@@ -332,7 +337,8 @@ describe('ownership: a claim stays until its removal is confirmed', () => {
     const hs = fakeHomeserver([A]);
     vi.stubGlobal('fetch', hs.fetchMock);
     hs.clientIgnores(A, B);
-    expect((await setMatrixIgnore(ALICE, BOB, true, config)).status).toBe('unchanged');
+    await setMatrixIgnore(ALICE, BOB, true, config);
+    expect(hs.owned(A)).toEqual([]);
     await reconcileMatrixIgnores(ALICE, [], config);
     expect(hs.ignored(A)).toEqual([B]);
     expect(hs.owned(A)).toEqual([]);
@@ -348,6 +354,109 @@ describe('ownership: a claim stays until its removal is confirmed', () => {
     await setMatrixIgnore(ALICE, BOB, false, config);
     expect(hs.ignored(A)).toEqual([B, C].sort());
   });
+});
+
+describe('a failed off is never undone by a later, unrelated call', () => {
+  for (const [name, fail] of [
+    ['the record write after the list', (hs: ReturnType<typeof fakeHomeserver>) => hs.failNth(isRecordPut(A), 2)],
+    ['the list write', (hs: ReturnType<typeof fakeHomeserver>) => hs.failNth(isList(A))],
+  ] as const) {
+    it(`${name} fails on off(B); then on(C) leaves B unblocked`, async () => {
+      const hs = fakeHomeserver([A]);
+      vi.stubGlobal('fetch', hs.fetchMock);
+      await setMatrixIgnore(ALICE, BOB, true, config);
+      fail(hs);
+      await expect(setMatrixIgnore(ALICE, BOB, false, config)).rejects.toThrow();
+      await setMatrixIgnore(ALICE, CAROL, true, config);
+      expect(hs.ignored(A)).toEqual([C]);
+      expect(hs.get(A, RECORD)).toEqual({ target: [C], users: [C], own: [] });
+    });
+  }
+
+  it('an unconfirmed removal seen settled by a later call no longer claims a hand-set ignore', async () => {
+    const hs = fakeHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    await setMatrixIgnore(ALICE, BOB, true, config);
+    hs.failNth(isRecordPut(A), 2);
+    await expect(setMatrixIgnore(ALICE, BOB, false, config)).rejects.toThrow();
+    await setMatrixIgnore(ALICE, CAROL, true, config); // observes B gone and untargeted
+    hs.clientIgnores(A, B);
+    await reconcileMatrixIgnores(ALICE, [CAROL], config);
+    expect(hs.ignored(A)).toEqual([B, C].sort());
+  });
+});
+
+describe('seeded fuzz: sets, reconciles, faults and own edits settle at own + target', () => {
+  const OWNS = ['@own1:chat.example.org', '@own2:chat.example.org', '@own3:chat.example.org'];
+  const faults: Fault[] = ['500', 'throw', 'applied-500', 'applied-throw'];
+
+  function prng(seed: number) {
+    return () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  it('500 runs', async () => {
+    const people = [BOB, CAROL, DAVE];
+    const mxidOf = new Map([[BOB, B], [CAROL, C], [DAVE, D]]);
+    for (let run = 0; run < 500; run++) {
+      const rand = prng(run + 1);
+      const pick = <T,>(items: readonly T[]) => items[Math.floor(rand() * items.length)]!;
+      const subset = <T,>(items: readonly T[]) => items.filter(() => rand() < 0.5);
+      const hs = fakeHomeserver([A], { delay: false });
+      vi.stubGlobal('fetch', hs.fetchMock);
+      const own = new Set(subset(OWNS));
+      hs.set(A, LIST, { ignored_users: Object.fromEntries([...own].map((u) => [u, {}])) });
+      let truth = new Set<string>();
+      const log: string[] = [];
+
+      const attempt = async (op: () => Promise<unknown>) => {
+        const tryOnce = async (faulty: boolean) => {
+          if (faulty) hs.fault(1 + Math.floor(rand() * 9), pick(faults));
+          const ok = await op().then(() => true, () => false);
+          hs.clearFault();
+          return ok;
+        };
+        if (!(await tryOnce(rand() < 0.6)) && !(await tryOnce(rand() < 0.4))) await op(); // a clean retry always succeeds
+        // Settled after every call that succeeded, not only after a final reconcile.
+        expect(hs.ignored(A), `run ${run}: ${log.join('; ')}`).toEqual(settled());
+      };
+      const settled = () => [...own, ...[...truth].map((w) => mxidOf.get(w)!)].sort();
+
+      for (let step = 0; step < 6; step++) {
+        const roll = rand();
+        if (roll < 0.45) {
+          const who = pick(people);
+          const on = rand() < 0.6;
+          on ? truth.add(who) : truth.delete(who);
+          log.push(`set ${who.slice(8, 11)} ${on}`);
+          await attempt(() => setMatrixIgnore(ALICE, who, on, config));
+        } else if (roll < 0.75) {
+          truth = new Set(subset(people));
+          log.push(`reconcile ${[...truth].map((w) => w.slice(8, 11))}`);
+          const snapshot = [...truth];
+          await attempt(() => reconcileMatrixIgnores(ALICE, snapshot, config));
+        } else {
+          const entry = pick(OWNS);
+          own.has(entry) ? own.delete(entry) : own.add(entry);
+          log.push(`client ${entry.slice(1, 5)} ${own.has(entry)}`);
+          hs.set(A, LIST, {
+            ignored_users: Object.fromEntries(
+              [...hs.ignored(A).filter((u) => u !== entry), ...(own.has(entry) ? [entry] : [])].map((u) => [u, {}])
+            ),
+          });
+        }
+      }
+
+      const label = `run ${run}: ${log.join('; ')}`;
+      await reconcileMatrixIgnores(ALICE, [...truth], config);
+      expect(hs.ignored(A), label).toEqual(settled());
+      expect(await reconcileMatrixIgnores(ALICE, [...truth], config), label).toEqual({ mxid: A, status: 'unchanged' });
+    }
+  }, 60_000);
 });
 
 describe('every failure is repaired by the next call', () => {
@@ -387,7 +496,7 @@ describe('every failure is repaired by the next call', () => {
           const expected = [OWN, ...scenario.target()].sort();
           expect(hs.ignored(A), label).toEqual(expected);
           expect(hs.get(A)?.ignored_users?.[OWN], label).toEqual({ note: 'mine' });
-          expect(hs.get(A, RECORD), label).toEqual({ users: scenario.target().sort(), own: [OWN] });
+          expect(hs.get(A, RECORD), label).toEqual({ target: scenario.target().sort(), users: scenario.target().sort(), own: [OWN] });
           expect(await reconcileMatrixIgnores(ALICE, scenario.targetWebIds, config), label).toEqual({ mxid: A, status: 'unchanged' });
           expect(hs.ignored(A), label).toEqual(expected);
         }
@@ -406,7 +515,7 @@ describe('an unreadable record is rebuilt, not refused', () => {
     hs.set(A, RECORD, { users: B, own: [OWN] });
     expect((await reconcileMatrixIgnores(ALICE, [], config)).status).toBe('updated');
     expect(hs.ignored(A)).toEqual([OWN]);
-    expect(hs.get(A, RECORD)).toEqual({ users: [], own: [OWN] });
+    expect(hs.get(A, RECORD)).toEqual({ target: [], users: [], own: [OWN] });
     expect(warn).toHaveBeenCalled();
   });
 
@@ -478,7 +587,7 @@ describe("another client's write during a change", () => {
     });
     expect(await setMatrixIgnore(ALICE, BOB, false, config)).toEqual({ mxid: A, status: 'updated' });
     expect(hs.ignored(A)).toEqual([D]);
-    expect(hs.get(A, RECORD)).toEqual({ users: [], own: [D] });
+    expect(hs.get(A, RECORD)).toEqual({ target: [], users: [], own: [D] });
   });
 
   it('control: without a concurrent write the list is written once', async () => {

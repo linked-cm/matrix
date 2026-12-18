@@ -18,7 +18,8 @@ const MAX_MERGE_ATTEMPTS = 3;
 export interface MatrixIgnoreResult {
   mxid: string;
   /**
-   * `updated`: the list changed. `unchanged`: it already matched.
+   * `updated`: the list or the package's record changed. `unchanged`: both
+   * already matched.
    * `no-account`: the person has no Matrix account yet, so nothing was written;
    * the bridge's `ignoredWebIdsFor` (or `reconcileMatrixIgnores`) applies it
    * at provisioning.
@@ -109,62 +110,93 @@ async function readList(target: Target) {
 }
 
 /**
- * The package's record: `users`, the entries it owns, and `own`, the entries
- * it last saw in the list without owning. A field that does not parse (the
- * person's client can edit this event) is `undefined`; the record is then
- * rebuilt rather than refusing every later call.
+ * The package's record: `target`, the entries the host wants ignored;
+ * `users`, the entries the package owns; and `own`, the entries it last saw
+ * in the list without owning. A field that does not parse (the person's client
+ * can edit this event) is `undefined`, and the record is rebuilt rather than
+ * refusing every later call.
  */
 async function readRecord(target: Target) {
-  const { users, own, ...rest } = await readAccountData(target, target.recordType);
+  const { users, own, target: wanted, ...rest } = await readAccountData(target, target.recordType);
   const set = (value: unknown): Set<string> | undefined => {
     if (value === undefined) return new Set();
     if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string')) return undefined;
     return new Set(value);
   };
   const owned = set(users);
-  // Without a readable `users`, a missing `own` means unknown, not empty.
-  const record = { users: owned, own: own === undefined && !owned ? undefined : set(own), rest };
-  if (!record.users || !record.own) {
+  // Without a readable `users`, a missing `own` or `target` means unknown, not empty.
+  const record = {
+    users: owned,
+    own: own === undefined && !owned ? undefined : set(own),
+    target: wanted === undefined ? owned && new Set(owned) : set(wanted),
+    rest,
+  };
+  if (!record.users || !record.own || !record.target) {
     console.warn(`[matrix:ignores] rebuilding an unreadable ${target.recordType} for ${target.mxid}`);
   }
   return record;
 }
 
-const writeRecord = (target: Target, users: ReadonlySet<string>, own: ReadonlySet<string>, rest: Record<string, unknown>) =>
-  writeAccountData(target, target.recordType, { ...rest, users: [...users].sort(), own: [...own].sort() });
+interface RecordState {
+  users: ReadonlySet<string>;
+  own: ReadonlySet<string>;
+  target: ReadonlySet<string>;
+}
+
+const writeRecord = (target: Target, state: RecordState, rest: Record<string, unknown>) =>
+  writeAccountData(target, target.recordType, {
+    ...rest,
+    target: [...state.target].sort(),
+    users: [...state.users].sort(),
+    own: [...state.own].sort(),
+  });
+
+const sameRecord = (a: RecordState, b: Partial<RecordState>) =>
+  !!b.users && !!b.own && !!b.target && sameSet(a.users, b.users) && sameSet(a.own, b.own) && sameSet(a.target, b.target);
 
 /**
- * Ownership rule. An entry already in the list when the package first wants
- * it is the person's own and is never claimed. An entry the package adds is
- * claimed in the record before the list is written, and stays the package's
- * until its removal is confirmed: the list read back without it, then the
- * record updated. A failure never changes ownership, so every step can be
- * repeated: each call derives the list it wants from the record and the
- * host's target (`list − (owned − target) ∪ (owned ∩ target)`), re-reads the
- * list just before writing, verifies after, and merges onto a write that
- * landed in between, additions and removals alike. If the record does not
- * parse, `own` (else the target) decides what the package owns.
+ * Ownership rule. The record keeps the host's target apart from the package's
+ * claims: the list wanted is always derived from the target, the claims only
+ * say which entries the package may remove. An entry already in the list when
+ * the package first wants it is the person's own and is never claimed. An
+ * entry the package adds is claimed before the list is written and stays
+ * claimed until it is seen gone from the list while not targeted. A failure
+ * never changes ownership, so every step can be repeated: each call writes the
+ * record first, derives `list − (claims − target) ∪ (claims ∩ target)`,
+ * re-reads the list just before writing, verifies after, and merges onto a
+ * write that landed in between, additions and removals alike. If the record
+ * does not parse, `own` (else the target) decides what the package owns, and
+ * the claims (else the new target) stand in for the stored target.
  */
 async function applyChange(
   target: Target,
-  plan: (owned: ReadonlySet<string>) => ReadonlySet<string>,
+  plan: (stored: ReadonlySet<string>) => ReadonlySet<string>,
 ): Promise<MatrixIgnoreResult> {
   const before = await readList(target);
   const listed = (mxid: string) => has(before.ignored, mxid);
   const record = await readRecord(target);
-  let owned: Set<string> | undefined =
-    record.users ?? (record.own ? new Set(Object.keys(before.ignored).filter((mxid) => !record.own!.has(mxid))) : undefined);
-  const wanted = new Set([...plan(owned ?? new Set())].filter((mxid) => mxid !== target.mxid));
-  owned ??= new Set([...wanted].filter(listed));
+  const wanted = new Set([...plan(record.target ?? new Set())].filter((mxid) => mxid !== target.mxid));
+  const owned =
+    record.users ??
+    (record.own
+      ? new Set(Object.keys(before.ignored).filter((mxid) => !record.own!.has(mxid)))
+      : new Set([...wanted].filter(listed)));
 
-  // New claims are entries not in the list yet; one already there unclaimed is the person's.
-  const claims = new Set([...owned, ...[...wanted].filter((mxid) => !listed(mxid))]);
+  // A claim neither listed nor wanted is a removal confirmed by observation.
+  // New claims are wanted entries not in the list yet; one already there unclaimed is the person's.
+  const claims = new Set([
+    ...[...owned].filter((mxid) => listed(mxid) || wanted.has(mxid)),
+    ...[...wanted].filter((mxid) => !listed(mxid)),
+  ]);
   const adds = [...claims].filter((mxid) => wanted.has(mxid));
   const removes = [...claims].filter((mxid) => !wanted.has(mxid));
-  const ownSeen = new Set(Object.keys(before.ignored).filter((mxid) => !claims.has(mxid)));
-  const recordFresh = (users: ReadonlySet<string>, own: ReadonlySet<string>) =>
-    record.users !== undefined && record.own !== undefined && sameSet(users, record.users) && sameSet(own, record.own);
-  if (!recordFresh(claims, ownSeen)) await writeRecord(target, claims, ownSeen, record.rest);
+  const announced: RecordState = {
+    users: claims,
+    own: new Set(Object.keys(before.ignored).filter((mxid) => !claims.has(mxid))),
+    target: wanted,
+  };
+  let recordChanged = !sameRecord(announced, record);
+  if (recordChanged) await writeRecord(target, announced, record.rest);
 
   let final = before.ignored;
   let listChanged = false;
@@ -193,10 +225,16 @@ async function applyChange(
 
   // A removal is confirmed now that the list was read back without it.
   const users = new Set([...claims].filter((mxid) => wanted.has(mxid) || has(final, mxid)));
-  const own = new Set(Object.keys(final).filter((mxid) => !users.has(mxid)));
-  if (!sameSet(users, claims) || !sameSet(own, ownSeen)) await writeRecord(target, users, own, record.rest);
-  const claimsChanged = !record.users || !sameSet(users, record.users);
-  return { mxid: target.mxid, status: listChanged || claimsChanged ? 'updated' : 'unchanged' };
+  const settled: RecordState = {
+    users,
+    own: new Set(Object.keys(final).filter((mxid) => !users.has(mxid))),
+    target: wanted,
+  };
+  if (!sameRecord(settled, announced)) {
+    await writeRecord(target, settled, record.rest);
+    recordChanged = recordChanged || !sameSet(users, record.users ?? new Set());
+  }
+  return { mxid: target.mxid, status: listChanged || recordChanged ? 'updated' : 'unchanged' };
 }
 
 // One change at a time per person, in call order: a call joins its person's
@@ -262,8 +300,8 @@ export function setMatrixIgnore(
       const target = await targetFor(from, config);
       if (!(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
       const other = await matrixMxidFor(to, config);
-      return applyChange(target, (owned) => {
-        const wanted = new Set(owned);
+      return applyChange(target, (stored) => {
+        const wanted = new Set(stored);
         if (on) wanted.add(other);
         else wanted.delete(other);
         return wanted;
