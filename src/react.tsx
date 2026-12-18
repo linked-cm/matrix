@@ -45,6 +45,8 @@ export interface MatrixTransportOptions {
   requireEnforcement?: boolean | MatrixEnforcementRequirement;
   /** Hide relay-carried events from people in the viewer's ignore list (`MatrixMessagingOptions.hideIgnoredActors`). */
   hideIgnoredActors?: boolean;
+  /** Trust the author stamp on events from this server's relay identities (`MatrixMessagingOptions.relayIdentityServer`). */
+  relayIdentityServer?: string;
   /** Expose the seam (never credentials) on `window[debugHandle]` for devtools. */
   debugHandle?: string;
 }
@@ -92,6 +94,7 @@ async function connect(): Promise<void> {
   const debugHandle = options.debugHandle;
   const requireEnforcement = options.requireEnforcement;
   const hideIgnoredActors = options.hideIgnoredActors;
+  const relayIdentityServer = options.relayIdentityServer;
   const generation = ++connectGeneration;
   openedFor = webId;
   state = 'connecting';
@@ -109,6 +112,7 @@ async function connect(): Promise<void> {
       enforcementHeaders: headers,
       enforcementCredentials: credentials,
       hideIgnoredActors,
+      ...(relayIdentityServer === undefined ? {} : { relayIdentityServer }),
     });
     if (generation !== connectGeneration) {
       transport.stop();

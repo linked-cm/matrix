@@ -1,3 +1,4 @@
+import { isRelayIdentityMxid } from '../mxid.js';
 import type {
   MatrixSessionRequest,
   MatrixSessionResponse,
@@ -203,15 +204,29 @@ function changedEventOf(
  * Logical author of a raw Matrix event, the way the client projects it: the
  * actor the relay stamped when one of `relayUserIds` sent the event, else the
  * Matrix sender. A stamp on an event a relay did not send is ignored.
+ *
+ * `relayIdentityServer` (opt-in): also trust the stamp on an event sent by a
+ * relay identity (`@p_r_<26 base32>:<relayIdentityServer>`, see
+ * `sendAsRelayIdentity`). Only the appservice can act as one, so its stamp is
+ * as trustworthy as the bot's. The same shape on any other server is its own
+ * author.
  */
 export function matrixEventActorOf(
   event: { sender?: unknown; content?: unknown },
-  options: { relayUserIds: Iterable<string>; actorContentField?: string }
+  options: {
+    relayUserIds: Iterable<string>;
+    actorContentField?: string;
+    relayIdentityServer?: string;
+  }
 ): string | undefined {
   const sender = typeof event?.sender === 'string' ? event.sender : undefined;
   if (!sender) return undefined;
   const relays = new Set(options.relayUserIds);
-  if (!relays.has(sender) || !isRecord(event.content)) return sender;
+  const trusted =
+    relays.has(sender) ||
+    (typeof options.relayIdentityServer === 'string' &&
+      isRelayIdentityMxid(sender, options.relayIdentityServer));
+  if (!trusted || !isRecord(event.content)) return sender;
   const stamp =
     event.content[options.actorContentField ?? DEFAULT_MATRIX_ACTOR_FIELD];
   return isRecord(stamp) && typeof stamp.id === 'string' && stamp.id
