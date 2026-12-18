@@ -386,7 +386,7 @@ describe('a failed off is never undone by a later, unrelated call', () => {
   });
 });
 
-describe('seeded fuzz: sets, reconciles, faults and own edits settle at own + target', () => {
+describe('seeded fuzz: sets, reconciles, faults, abandoned calls and own edits', () => {
   const OWNS = ['@own1:chat.example.org', '@own2:chat.example.org', '@own3:chat.example.org'];
   const faults: Fault[] = ['500', 'throw', 'applied-500', 'applied-throw'];
 
@@ -413,16 +413,43 @@ describe('seeded fuzz: sets, reconciles, faults and own edits settle at own + ta
       let truth = new Set<string>();
       const log: string[] = [];
 
-      const attempt = async (op: () => Promise<unknown>) => {
+      // Counterparts with abandoned requests since their last successful one, and the states
+      // those requests asked for: the package may have applied any of them, or none.
+      const unsettled = new Map<string, Set<boolean>>();
+      const label = () => `run ${run}: ${log.join('; ')}`;
+
+      /** Runs `op` with faults; a host sometimes abandons a failed call. Returns whether it succeeded. */
+      const attempt = async (op: () => Promise<unknown>, touches: readonly string[], asked: (who: string) => boolean) => {
+        const listBefore = new Set(hs.ignored(A));
         const tryOnce = async (faulty: boolean) => {
           if (faulty) hs.fault(1 + Math.floor(rand() * 9), pick(faults));
           const ok = await op().then(() => true, () => false);
           hs.clearFault();
           return ok;
         };
-        if (!(await tryOnce(rand() < 0.6)) && !(await tryOnce(rand() < 0.4))) await op(); // a clean retry always succeeds
-        // Settled after every call that succeeded, not only after a final reconcile.
-        expect(hs.ignored(A), `run ${run}: ${log.join('; ')}`).toEqual(settled());
+        let ok = await tryOnce(rand() < 0.6);
+        if (!ok && rand() < 0.35) {
+          log.push('abandoned');
+          for (const who of touches) unsettled.set(who, (unsettled.get(who) ?? new Set()).add(asked(who)));
+          return;
+        }
+        if (!ok) ok = await tryOnce(rand() < 0.4);
+        if (!ok) await op(); // a clean retry always succeeds
+        for (const who of touches) unsettled.delete(who);
+        // After a call that succeeded: every settled counterpart matches the host's request,
+        // own entries are exactly the person's, and an unsettled counterpart changes only to a
+        // state one of its abandoned requests asked for (an unrelated call never undoes one).
+        const list = new Set(hs.ignored(A));
+        for (const entry of OWNS) expect(list.has(entry), label()).toBe(own.has(entry));
+        for (const who of people) {
+          const mxid = mxidOf.get(who)!;
+          const pending = unsettled.get(who);
+          if (!pending) expect(list.has(mxid), `${label()} ${who}`).toBe(truth.has(who));
+          else if (list.has(mxid) !== listBefore.has(mxid)) {
+            expect(pending.has(list.has(mxid)), `${label()} ${who} moved against every request`).toBe(true);
+          }
+        }
+        expect(list.size, label()).toBe(own.size + people.filter((w) => list.has(mxidOf.get(w)!)).length);
       };
       const settled = () => [...own, ...[...truth].map((w) => mxidOf.get(w)!)].sort();
 
@@ -433,12 +460,12 @@ describe('seeded fuzz: sets, reconciles, faults and own edits settle at own + ta
           const on = rand() < 0.6;
           on ? truth.add(who) : truth.delete(who);
           log.push(`set ${who.slice(8, 11)} ${on}`);
-          await attempt(() => setMatrixIgnore(ALICE, who, on, config));
+          await attempt(() => setMatrixIgnore(ALICE, who, on, config), [who], () => on);
         } else if (roll < 0.75) {
           truth = new Set(subset(people));
           log.push(`reconcile ${[...truth].map((w) => w.slice(8, 11))}`);
           const snapshot = [...truth];
-          await attempt(() => reconcileMatrixIgnores(ALICE, snapshot, config));
+          await attempt(() => reconcileMatrixIgnores(ALICE, snapshot, config), people, (who) => snapshot.includes(who));
         } else {
           const entry = pick(OWNS);
           own.has(entry) ? own.delete(entry) : own.add(entry);
@@ -451,10 +478,10 @@ describe('seeded fuzz: sets, reconciles, faults and own edits settle at own + ta
         }
       }
 
-      const label = `run ${run}: ${log.join('; ')}`;
+      // The host's truth counts abandoned calls as requested.
       await reconcileMatrixIgnores(ALICE, [...truth], config);
-      expect(hs.ignored(A), label).toEqual(settled());
-      expect(await reconcileMatrixIgnores(ALICE, [...truth], config), label).toEqual({ mxid: A, status: 'unchanged' });
+      expect(hs.ignored(A), label()).toEqual(settled());
+      expect(await reconcileMatrixIgnores(ALICE, [...truth], config), label()).toEqual({ mxid: A, status: 'unchanged' });
     }
   }, 60_000);
 });
