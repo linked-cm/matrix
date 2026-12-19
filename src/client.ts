@@ -33,6 +33,7 @@ import {
   type MatrixNamespaceConfig,
   resolveMatrixNamespace,
 } from './config.js';
+import { isRelayIdentityMxid } from './mxid.js';
 import {
   assertMatrixEnforcement,
   type MatrixEnforcementRequirement,
@@ -81,6 +82,8 @@ export interface MatrixMessagingOptions {
    * MXIDs from the host (keyed hosts have none in the browser).
    */
   hideIgnoredActors?: boolean;
+  /** Trust the author stamp from this server's relay identities, as from `botUserIds`. */
+  relayIdentityServer?: string;
 }
 
 export interface FetchMatrixSessionOptions {
@@ -130,13 +133,23 @@ function isValidMegolmRoom(room: any): boolean {
   return enc?.getContent?.()?.algorithm === MEGOLM_ALGORITHM;
 }
 
+/** Whose stamps are trusted: the bots, and with `relayIdentityServer` that server's relay identities. */
+interface TrustedRelays {
+  bots: Set<string>;
+  relayIdentityServer?: string;
+}
+
 function resolveActorFromContent(
   transportSender: string,
   content: Record<string, unknown>,
-  config: MatrixNamespaceConfig,
-  bots: Set<string>
+  config: Pick<MatrixNamespaceConfig, 'actorContentField'>,
+  trusted: TrustedRelays
 ): { sender: string; actor?: { id: string; name?: unknown } } {
-  const stampedActor = bots.has(transportSender)
+  const isTrusted =
+    trusted.bots.has(transportSender) ||
+    (typeof trusted.relayIdentityServer === 'string' &&
+      isRelayIdentityMxid(transportSender, trusted.relayIdentityServer));
+  const stampedActor = isTrusted
     ? (content[config.actorContentField] as unknown)
     : undefined;
   const actor =
@@ -154,8 +167,10 @@ function snapshotRoom(
   myMxid: string,
   config: MatrixNamespaceConfig,
   bots: Set<string>,
-  ignored?: ReadonlySet<string>
+  ignored?: ReadonlySet<string>,
+  relayIdentityServer?: string
 ): RoomSnapshot {
+  const trusted: TrustedRelays = { bots, relayIdentityServer };
   const isIgnored = (sender: string) =>
     sender !== myMxid && !!ignored?.has(sender);
   const state = room.currentState;
@@ -181,7 +196,7 @@ function snapshotRoom(
       transportSender,
       content,
       config,
-      bots
+      trusted
     );
     return {
       id: ev.getId?.() ?? '',
@@ -223,7 +238,7 @@ function snapshotRoom(
       transportSender,
       bundledContent,
       config,
-      bots
+      trusted
     );
     seenIds.add(bundled.event_id);
     if (isIgnored(sender)) continue;
@@ -324,7 +339,14 @@ export async function createMatrixMessaging(
     const rooms: RoomSnapshot[] = client
       .getRooms()
       .map((room: any) =>
-        snapshotRoom(room, session.mxid, config, bots, ignored)
+        snapshotRoom(
+          room,
+          session.mxid,
+          config,
+          bots,
+          ignored,
+          options.relayIdentityServer
+        )
       );
     for (const room of rooms) {
       const serverEventIds = new Set(room.events.map((event) => event.id));

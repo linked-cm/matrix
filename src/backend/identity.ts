@@ -9,13 +9,16 @@
  * user-scoped access token.
  */
 import {
+  accountDataPath,
   bridgeTarget,
-  DEFAULT_REGISTRATION_PATH,
+  DEFAULT_WEBID_ACCOUNT_DATA,
+  homeserverCaller,
   hs,
   HS_URL,
   MatrixBridgeError,
   matrixAsToken,
   matrixHsToken,
+  requireAsToken,
 } from './bridge.js';
 import { reconcileMatrixIgnoresForMint } from './ignores.js';
 import { matrixLocalpartFor, type MatrixIdDerivationConfig } from './mxid.js';
@@ -61,9 +64,27 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
    * sessions are minted exactly as before.
    */
   ignoredWebIdsFor?: (webId: string) => Iterable<string> | Promise<Iterable<string>>;
+  /** Ignore lists also name each counterpart's relay identity (see docs/relay-identities.md). */
+  relayIdentities?: boolean;
+  /**
+   * Required with `relayIdentities` and by `sendAsRelayIdentity`: record a
+   * person's relay identity for reverse lookup, separately from
+   * `recordIdentity`, so a host that keeps one Matrix id per WebID never has
+   * its main id replaced. Unlike `recordIdentity` it is fatal: a relay
+   * identity the host cannot resolve would be an unknown member in its rooms
+   * (and lose the host's membership and age rules), so nothing is sent.
+   * It must be idempotent: it can run again after a restart or for a
+   * concurrent first post.
+   */
+  recordRelayIdentity?: (webId: string, relayMxid: string) => Promise<unknown>;
+  /**
+   * Milliseconds before a homeserver request counts as unreachable. Applies
+   * to every call when set; unset, only relay-identity calls (and ignores
+   * with `relayIdentities`) time out, after 10000.
+   */
+  homeserverTimeoutMs?: number;
 }
 
-const DEFAULT_WEBID_ACCOUNT_DATA = 'cm.linked.webid';
 
 /** What BROWSERS should dial: the public domain when fronted by Caddy
  *  (staging/prod), else the loopback that local dev genuinely exposes. */
@@ -96,13 +117,7 @@ export async function ensureMatrixSession(
   config: MatrixBridgeConfig,
   displayName?: string,
 ): Promise<MatrixIdentity> {
-  const registrationPath = config.registrationPath ?? DEFAULT_REGISTRATION_PATH;
-  const asToken = matrixAsToken(registrationPath);
-  if (!asToken) {
-    throw new Error(
-      `Matrix bridge is not configured (no as_token in env or ${registrationPath}) — run the bootstrap script.`,
-    );
-  }
+  const asToken = requireAsToken(config, (message) => new Error(message));
   // Configured derivation: `keyed` mode throws here, before any homeserver
   // call, when the key is missing or short.
   const localpart = await matrixLocalpartFor(webId, config);
@@ -134,6 +149,9 @@ async function mintSession(
     '/register',
     { type: 'm.login.application_service', username: localpart },
     asToken,
+    '',
+    'POST',
+    config.homeserverTimeoutMs,
   );
   if (!session.ok && session.json?.errcode === 'M_USER_IN_USE') {
     session = await hs(
@@ -143,6 +161,9 @@ async function mintSession(
         identifier: { type: 'm.id.user', user: localpart },
       },
       asToken,
+      '',
+      'POST',
+      config.homeserverTimeoutMs,
     );
   }
   if (!session.ok || !session.json?.access_token) {
@@ -156,31 +177,25 @@ async function mintSession(
   // WebID on the Matrix account: chat identity resolves back to linked data.
   // Account data is per-user server-side storage; the write is idempotent and
   // non-fatal (profile sugar, not a safety property).
-  await fetch(
-    `${HS_URL()}/_matrix/client/v3/user/${encodeURIComponent(mxid)}/account_data/${encodeURIComponent(config.webIdAccountDataType ?? DEFAULT_WEBID_ACCOUNT_DATA)}`,
-    {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify({ webId }),
-    },
+  await hs(
+    accountDataPath(mxid, config.webIdAccountDataType ?? DEFAULT_WEBID_ACCOUNT_DATA),
+    { webId },
+    accessToken,
+    '',
+    'PUT',
+    config.homeserverTimeoutMs,
   ).catch(() => {});
 
   // Human display name on the puppet (authors otherwise render as raw MXIDs).
   // Cosmetic, never identity: the MXID stays the opaque anchor.
   if (displayName?.trim()) {
-    await fetch(
-      `${HS_URL()}/_matrix/client/v3/profile/${encodeURIComponent(mxid)}/displayname`,
-      {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({ displayname: displayName.trim() }),
-      },
+    await hs(
+      `/profile/${encodeURIComponent(mxid)}/displayname`,
+      { displayname: displayName.trim() },
+      accessToken,
+      '',
+      'PUT',
+      config.homeserverTimeoutMs,
     ).catch(() => {});
   }
 
@@ -209,6 +224,7 @@ async function mintSession(
         asToken,
         `?user_id=${encodeURIComponent(mxid)}`,
         'DELETE',
+        config.homeserverTimeoutMs,
       ).catch((error: unknown) => ({ ok: false, status: 0, json: undefined, error }));
       let leftover = '';
       if (!removed.ok) {
@@ -251,30 +267,25 @@ export class MatrixRevocationError extends MatrixBridgeError<MatrixRevocationErr
 const revocationTarget = (webId: string, config: MatrixBridgeConfig) =>
   bridgeTarget(webId, config, (message) => new MatrixRevocationError('not-configured', message));
 
+const revocation = homeserverCaller(
+  'Matrix revocation failed',
+  (kind, message, details: { status?: number; errcode?: string; cause?: unknown; step: string }) => new MatrixRevocationError(kind as MatrixRevocationErrorKind, message, details),
+);
+
 /** One appservice call asserted as `mxid`; any failure becomes a typed error. */
 async function revokeCall(
   path: string,
   asToken: string,
   mxid: string,
   method: 'POST' | 'DELETE',
+  timeoutMs?: number,
 ): Promise<void> {
-  let result: Awaited<ReturnType<typeof hs>>;
-  try {
-    result = await hs(path, {}, asToken, `?user_id=${encodeURIComponent(mxid)}`, method);
-  } catch (cause) {
-    throw new MatrixRevocationError('unreachable', 'Matrix revocation failed: homeserver unreachable', { cause });
-  }
+  const step = method === 'DELETE' ? 'device' : 'logout';
+  const result = await revocation.call(step, method, path, { token: asToken, timeoutMs }, mxid, {});
   if (result.ok) return;
   const errcode = typeof result.json?.errcode === 'string' ? result.json.errcode : undefined;
-  const kind =
-    result.status === 404 || errcode === 'M_NOT_FOUND' || errcode === 'M_UNKNOWN_DEVICE'
-      ? 'not-found'
-      : 'refused';
-  throw new MatrixRevocationError(
-    kind,
-    `Matrix revocation failed: ${errcode ?? result.status} ${result.json?.error ?? ''}`.trim(),
-    { status: result.status, errcode },
-  );
+  const notFound = result.status === 404 || errcode === 'M_NOT_FOUND' || errcode === 'M_UNKNOWN_DEVICE';
+  throw revocation.refused(step, result, notFound ? 'not-found' : 'refused');
 }
 
 /**
@@ -298,7 +309,7 @@ export async function revokeMatrixDevice(
     throw new TypeError('revokeMatrixDevice requires a deviceId');
   }
   const { asToken, mxid } = await revocationTarget(webId, config);
-  await revokeCall(`/devices/${encodeURIComponent(deviceId)}`, asToken, mxid, 'DELETE');
+  await revokeCall(`/devices/${encodeURIComponent(deviceId)}`, asToken, mxid, 'DELETE', config.homeserverTimeoutMs);
   return { mxid, deviceId };
 }
 
@@ -327,14 +338,14 @@ export async function revokeMatrixSessions(
   try {
     let firstError: unknown;
     try {
-      await revokeCall('/logout/all', asToken, mxid, 'POST');
+      await revokeCall('/logout/all', asToken, mxid, 'POST', config.homeserverTimeoutMs);
     } catch (error) {
       firstError = error;
     }
     const raced = [...(mintsInFlight.get(mxid) ?? [])];
     if (raced.length) {
       await Promise.allSettled(raced);
-      await revokeCall('/logout/all', asToken, mxid, 'POST');
+      await revokeCall('/logout/all', asToken, mxid, 'POST', config.homeserverTimeoutMs);
       firstError = undefined;
     }
     if (firstError !== undefined) throw firstError;

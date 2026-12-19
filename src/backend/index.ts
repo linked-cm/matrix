@@ -26,8 +26,24 @@ export {
   MATRIX_ID_KEY_ENV,
   matrixLocalpartFor,
   matrixMxidFor,
+  relayMxidFor,
   type MatrixIdDerivationConfig,
 } from './mxid.js';
+
+export { isRelayIdentityMxid } from '../mxid.js';
+
+export {
+  MatrixRelayIdentityError,
+  removeRelayIdentityFromRoom,
+  sendAsRelayIdentity,
+  type MatrixRelayIdentityErrorKind,
+  type MatrixRelayIdentityJoinContext,
+  type MatrixRelayIdentityRemoval,
+  type MatrixRelayIdentityOptions,
+  type MatrixRelayIdentitySend,
+  type MatrixRelayIdentitySendResult,
+  type MatrixRelayIdentityStep,
+} from './relay.js';
 
 export {
   createMatrixSessionHandler,

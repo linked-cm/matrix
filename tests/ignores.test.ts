@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { baseHomeserver, type Fault } from './fakeHomeserver.js';
 import * as backend from '../src/backend/index.js';
 import {
   createMatrixSessionHandler,
@@ -26,119 +27,7 @@ const config: MatrixBridgeConfig = {
 };
 const mx = (webId: string) => matrixMxidFor(webId, config);
 
-type Interceptor = (req: { method: string; path: string; user: string | null; body: any }) => Response | void;
-
-/**
- * In-memory homeserver: accounts, per-user account data, and the appservice
- * `user_id` assertion. Every response waits a random few milliseconds so
- * concurrent calls really interleave. `intercept` runs before each request is
- * served: it can answer instead, or change state first (another client's write).
- */
-type Fault = '500' | 'throw' | 'applied-500' | 'applied-throw';
-
-function fakeHomeserver(registered: string[], options: { delay?: boolean } = {}) {
-  const accounts = new Set(registered);
-  const accountData = new Map<string, Map<string, unknown>>();
-  const writes: { mxid: string; type: string; content: any }[] = [];
-  const requests: { method: string; path: string }[] = [];
-  const interceptors: Interceptor[] = [];
-  let fault: { at: number; kind: Fault } | undefined;
-  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
-
-  const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
-    if (options.delay !== false) await new Promise((resolve) => setTimeout(resolve, Math.random() * 4));
-    const url = new URL(String(input));
-    const method = init?.method ?? 'GET';
-    const path = decodeURIComponent(url.pathname.replace('/_matrix/client/v3', ''));
-    const body = init?.body === undefined ? undefined : JSON.parse(String(init.body));
-    requests.push({ method, path });
-    for (const intercept of [...interceptors]) {
-      const answer = intercept({ method, path, user: url.searchParams.get('user_id'), body });
-      if (answer) return answer;
-    }
-    const now = fault && fault.at === requests.length ? fault.kind : undefined;
-    if (now === '500') return json(500, { errcode: 'M_UNKNOWN' });
-    if (now === 'throw') throw new TypeError('fetch failed');
-    const response = serve(url, method, path, body, init);
-    if (now === 'applied-500') return json(500, { errcode: 'M_UNKNOWN' });
-    if (now === 'applied-throw') throw new TypeError('fetch failed');
-    return response;
-  });
-
-  function serve(url: URL, method: string, path: string, body: any, init?: RequestInit): Response {
-    if ((init?.headers as Record<string, string>)?.Authorization !== `Bearer ${AS_TOKEN}`) {
-      return json(401, { errcode: 'M_UNKNOWN_TOKEN' });
-    }
-    let m: RegExpMatchArray | null;
-    if ((m = path.match(/^\/profile\/([^/]+)$/))) {
-      return accounts.has(m[1]!) ? json(200, {}) : json(404, { errcode: 'M_NOT_FOUND' });
-    }
-    if ((m = path.match(/^\/user\/([^/]+)\/account_data\/([^/]+)$/))) {
-      const [, mxid, type] = m as unknown as [string, string, string];
-      if (url.searchParams.get('user_id') !== mxid) return json(403, { errcode: 'M_FORBIDDEN' });
-      const store = accountData.get(mxid) ?? new Map<string, unknown>();
-      accountData.set(mxid, store);
-      if (method === 'GET') {
-        return store.has(type)
-          ? json(200, structuredClone(store.get(type)))
-          : json(404, { errcode: 'M_NOT_FOUND', error: 'Data not found.' });
-      }
-      store.set(type, body);
-      writes.push({ mxid, type, content: body });
-      return json(200, {});
-    }
-    if (path === '/register') {
-      accounts.add(`@${body.username}:${SERVER_NAME}`);
-      return json(200, { access_token: `token-${body.username}`, device_id: 'DEV' });
-    }
-    return json(200, {});
-  }
-
-  const hs = {
-    fetchMock,
-    writes,
-    requests,
-    accounts,
-    /** The `nth` request from now (1-based) fails as `kind`. */
-    fault(nth: number, kind: Fault) {
-      fault = { at: requests.length + nth, kind };
-    },
-    clearFault() {
-      fault = undefined;
-    },
-    intercept(fn: Interceptor) {
-      interceptors.push(fn);
-    },
-    /** Answer the `nth` (1-based) request matching `match` with `response`, once. */
-    failNth(match: (method: string, path: string) => boolean, nth = 1, status = 500) {
-      let seen = 0;
-      hs.intercept(({ method, path }) => {
-        if (!match(method, path)) return;
-        seen += 1;
-        if (seen === nth) return json(status, { errcode: 'M_UNKNOWN', error: 'boom' });
-      });
-    },
-    get(mxid: string, type = LIST): any {
-      return accountData.get(mxid)?.get(type);
-    },
-    set(mxid: string, type: string, content: unknown) {
-      const store = accountData.get(mxid) ?? new Map<string, unknown>();
-      store.set(type, content);
-      accountData.set(mxid, store);
-    },
-    ignored(mxid: string): string[] {
-      return Object.keys(hs.get(mxid)?.ignored_users ?? {}).sort();
-    },
-    /** The person's own client ignoring someone, the way matrix-js-sdk writes: the whole list, every value {}. */
-    clientIgnores(mxid: string, other: string) {
-      hs.set(mxid, LIST, { ignored_users: Object.fromEntries([...hs.ignored(mxid), other].map((u) => [u, {}])) });
-    },
-    owned(mxid: string): string[] {
-      return hs.get(mxid, RECORD)?.users ?? [];
-    },
-  };
-  return hs;
-}
+const fakeHomeserver = (registered: string[], options: { delay?: boolean } = {}) => baseHomeserver({ registered, delay: options.delay });
 
 const isList = (mxid: string) => (method: string, path: string) => method === 'PUT' && path === `/user/${mxid}/account_data/${LIST}`;
 const isRecordPut = (mxid: string) => (method: string, path: string) => method === 'PUT' && path === `/user/${mxid}/account_data/${RECORD}`;
@@ -729,7 +618,7 @@ describe('ensureMatrixSession with ignoredWebIdsFor', () => {
       throw new Error('host store down');
     });
     await expect(ensureMatrixSession(BOB, { ...config, ignoredWebIdsFor })).rejects.toThrow(/ignore list could not be applied\.$/);
-    expect(hs.requests).toContainEqual({ method: 'DELETE', path: '/devices/DEV' });
+    expect(hs.requests).toContainEqual(expect.objectContaining({ method: 'DELETE', path: '/devices/DEV' }));
   });
 
   it('a bad WebID from the hook refuses the session with a typed invalid cause', async () => {

@@ -206,3 +206,16 @@ describe('relay enforcement contract', () => {
     ).toThrow(/allowDirectEncryptedRooms must be boolean/);
   });
 });
+
+describe('createModeratedRoomPowerLevels and relay identities', () => {
+  it('refuses a relay identity among the members (control: main ids are fine)', async () => {
+    const { createModeratedRoomPowerLevels } = await import('../src/backend/index.js');
+    expect(() =>
+      createModeratedRoomPowerLevels({ relayUserId: '@relay:x', memberUserIds: ['@p_r_abcdefghijklmnopqrstuvwxyz:x'] }),
+    ).toThrow(/relay identities/);
+    expect(createModeratedRoomPowerLevels({ relayUserId: '@relay:x', memberUserIds: ['@p_abcdefghijklmnopqrstuvwxyz:x'] }).users).toEqual({
+      '@relay:x': 100,
+      '@p_abcdefghijklmnopqrstuvwxyz:x': 0,
+    });
+  });
+});

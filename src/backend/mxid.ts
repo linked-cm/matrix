@@ -7,9 +7,12 @@
  */
 import type { MatrixIdDerivation } from '../config.js';
 import {
+  isRelayIdentityMxid,
   keyedLocalpartForWebId,
+  keyedRelayLocalpartForWebId,
   localpartForWebId,
   MIN_ID_KEY_BYTES,
+  relayLocalpartForWebId,
 } from '../mxid.js';
 
 /** Environment variable holding the `keyed` mode key when config has none. */
@@ -121,4 +124,34 @@ export async function matrixMxidFor(
   config: MatrixIdDerivationConfig & { serverName: string },
 ): Promise<string> {
   return `@${await matrixLocalpartFor(webId, config)}:${config.serverName}`;
+}
+
+/**
+ * The person's relay identity localpart (`p_r_<26 base32>`) under the
+ * configured derivation: the same mode and key as their main id, with the
+ * digest domain-separated so the two can never coincide.
+ */
+export async function relayLocalpartFor(
+  webId: string,
+  config: MatrixIdDerivationConfig,
+): Promise<string> {
+  const derivation = resolveDerivation(config);
+  return derivation.mode === 'keyed'
+    ? keyedRelayLocalpartForWebId(webId, derivation.key)
+    : relayLocalpartForWebId(webId);
+}
+
+/**
+ * The person's relay identity MXID, `@p_r_<26 base32>:<server>`: the second
+ * Matrix account the server sends as in moderated rooms. Never signed in.
+ */
+export async function relayMxidFor(
+  webId: string,
+  config: MatrixIdDerivationConfig & { serverName: string },
+): Promise<string> {
+  const mxid = `@${await relayLocalpartFor(webId, config)}:${config.serverName}`;
+  if (!isRelayIdentityMxid(mxid, config.serverName)) {
+    throw new Error('relay identity derivation produced an unexpected id');
+  }
+  return mxid;
 }

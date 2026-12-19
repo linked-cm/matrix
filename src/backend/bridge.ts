@@ -7,6 +7,29 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { matrixLocalpartFor, type MatrixIdDerivationConfig } from './mxid.js';
 
+export { isRecord } from './record.js';
+
+/** Account-data type storing the subject's WebID on a Matrix account. */
+export const DEFAULT_WEBID_ACCOUNT_DATA = 'cm.linked.webid';
+
+/**
+ * Run `task` after every earlier task queued under `key` in `queues`, in call
+ * order, whether they succeeded or failed. This process only.
+ */
+export function serialized<T>(queues: Map<string, Promise<unknown>>, key: string, task: () => Promise<T>): Promise<T> {
+  const previous = queues.get(key) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  queues.set(key, tail);
+  void tail.then(() => {
+    if (queues.get(key) === tail) queues.delete(key);
+  });
+  return run;
+}
+
 export const DEFAULT_REGISTRATION_PATH = 'infra/matrix/appservice.yaml';
 
 export const HS_URL = () => process.env.MATRIX_HS_URL || 'http://127.0.0.1:4148';
@@ -55,17 +78,66 @@ export async function hs(
   token: string,
   query = '',
   method: 'GET' | 'PUT' | 'POST' | 'DELETE' = 'POST',
-): Promise<{ ok: boolean; status: number; json: any }> {
+  timeoutMs?: number,
+): Promise<HsResult> {
   const res = await fetch(`${HS_URL()}/_matrix/client/v3${path}${query}`, {
     method,
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
+    // Opt-in: a hung request must not hold a queue (a room's levels, a person's ignores) forever.
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(homeserverTimeout(timeoutMs)) }),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const json: any = await res.json().catch(() => undefined);
   return { ok: res.ok, status: res.status, json };
+}
+
+/** The default for `MatrixBridgeConfig.homeserverTimeoutMs` where relay identities are used. */
+export const DEFAULT_HOMESERVER_TIMEOUT_MS = 10_000;
+
+export const homeserverTimeout = (timeoutMs: unknown): number =>
+  typeof timeoutMs === 'number' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_HOMESERVER_TIMEOUT_MS;
+
+export type HsResult = { ok: boolean; status: number; json: any };
+
+/** The appservice token and the request timeout, for `homeserverCaller`. */
+export interface HsTarget {
+  token: string;
+  timeoutMs?: number;
+}
+
+type ErrorDetails<S extends string> = { status?: number; errcode?: string; cause?: unknown; step: S };
+
+/**
+ * `call` and `refused` for one module, with its own typed error: a network
+ * failure or timeout is `unreachable`, a homeserver error `refused`.
+ */
+export function homeserverCaller<S extends string, E extends Error>(
+  prefix: string,
+  makeError: (kind: 'unreachable' | 'refused' | (string & {}), message: string, details: ErrorDetails<S>) => E,
+) {
+  const refused = (step: S, result?: Pick<HsResult, 'status' | 'json'>, kind: string = 'refused'): E => {
+    const errcode = typeof result?.json?.errcode === 'string' ? result.json.errcode : undefined;
+    const detail = result ? `: ${errcode ?? result.status} ${typeof result.json?.error === 'string' ? result.json.error : ''}` : '';
+    return makeError(kind, `${prefix} (${step})${detail}`.trim(), { status: result?.status, errcode, step });
+  };
+  const call = async (
+    step: S,
+    method: 'GET' | 'PUT' | 'POST' | 'DELETE',
+    path: string,
+    target: HsTarget,
+    asUser?: string,
+    body?: unknown,
+  ): Promise<HsResult> => {
+    try {
+      return await hs(path, body, target.token, asUser ? `?user_id=${encodeURIComponent(asUser)}` : '', method, target.timeoutMs);
+    } catch (cause) {
+      throw makeError('unreachable', `${prefix} (${step}): homeserver unreachable`, { cause, step });
+    }
+  };
+  return { call, refused };
 }
 
 /** Base of the backend's typed errors: a `kind`, plus the homeserver's answer when there was one. */
@@ -88,6 +160,31 @@ export class MatrixBridgeError<K extends string> extends Error {
   }
 }
 
+/** The message when `relayIdentities` or `sendAsRelayIdentity` has no `recordRelayIdentity`. */
+export const RELAY_RECORDER_REQUIRED = 'relayIdentities needs recordRelayIdentity, so the host can resolve relay identities';
+
+/** True when relay identities are on without the recorder they need. */
+export const missingRelayRecorder = (config: { relayIdentities?: boolean; recordRelayIdentity?: unknown }) =>
+  config.relayIdentities === true && typeof config.recordRelayIdentity !== 'function';
+
+export const accountDataPath = (mxid: string, type: string) =>
+  `/user/${encodeURIComponent(mxid)}/account_data/${encodeURIComponent(type)}`;
+
+/** The appservice token; `notConfigured` builds the caller's own typed error when there is none. */
+export function requireAsToken(
+  config: { registrationPath?: string },
+  notConfigured: (message: string) => Error,
+): string {
+  const registrationPath = config.registrationPath ?? DEFAULT_REGISTRATION_PATH;
+  const asToken = matrixAsToken(registrationPath);
+  if (!asToken) {
+    throw notConfigured(
+      `Matrix bridge is not configured (no as_token in env or ${registrationPath}) — run the bootstrap script.`,
+    );
+  }
+  return asToken;
+}
+
 /**
  * The appservice token and the person's MXID. `notConfigured` builds the
  * caller's own typed error when there is no as_token.
@@ -97,13 +194,7 @@ export async function bridgeTarget(
   config: MatrixIdDerivationConfig & { serverName: string; registrationPath?: string },
   notConfigured: (message: string) => Error,
 ): Promise<{ asToken: string; mxid: string }> {
-  const registrationPath = config.registrationPath ?? DEFAULT_REGISTRATION_PATH;
-  const asToken = matrixAsToken(registrationPath);
-  if (!asToken) {
-    throw notConfigured(
-      `Matrix bridge is not configured (no as_token in env or ${registrationPath}) — run the bootstrap script.`,
-    );
-  }
+  const asToken = requireAsToken(config, notConfigured);
   const localpart = await matrixLocalpartFor(webId, config);
   return { asToken, mxid: `@${localpart}:${config.serverName}` };
 }

@@ -68,6 +68,20 @@ function localpartOf(digest: ArrayBuffer): string {
 }
 
 /**
+ * Relay identity ids, `@p_r_<26 base32>`: never a main id (base32 has no `_`),
+ * and the hashed `relay:` + WebID never equals a main-id input (which starts
+ * with `http`). See docs/relay-identities.md.
+ */
+const RELAY_LOCALPART_PREFIX = 'p_r_';
+const RELAY_DOMAIN = 'relay:';
+
+function relayLocalpartOf(digest: ArrayBuffer): string {
+  return `${RELAY_LOCALPART_PREFIX}${base32(new Uint8Array(digest), LOCALPART_HASH_CHARS)}`;
+}
+
+const relayInput = (webId: string) => new TextEncoder().encode(`${RELAY_DOMAIN}${canonicalWebId(webId)}`);
+
+/**
  * `public` mode localpart: SHA-256 of the canonical WebID. Computable by anyone.
  *
  * @remarks Public mode only. Do not use it in a `keyed` deployment: it yields
@@ -101,12 +115,24 @@ export async function keyedLocalpartForWebId(
   webId: string,
   key: Uint8Array,
 ): Promise<string> {
+  return localpartOf(await hmac(key, new TextEncoder().encode(canonicalWebId(webId))));
+}
+
+/**
+ * `public` mode relay identity localpart. Server-side callers use the backend's
+ * `relayMxidFor(webId, config)`, which applies the configured mode.
+ * @internal Not part of the package entry.
+ */
+export async function relayLocalpartForWebId(webId: string): Promise<string> {
+  return relayLocalpartOf(await globalThis.crypto.subtle.digest('SHA-256', relayInput(webId)));
+}
+
+async function hmac(key: Uint8Array, data: Uint8Array): Promise<ArrayBuffer> {
   if (!(key instanceof Uint8Array) || key.byteLength < MIN_ID_KEY_BYTES) {
     throw new Error(
       `keyed Matrix id derivation needs a key of at least ${MIN_ID_KEY_BYTES} bytes`,
     );
   }
-  const data = new TextEncoder().encode(canonicalWebId(webId));
   const cryptoKey = await globalThis.crypto.subtle.importKey(
     'raw',
     new Uint8Array(key), // a copy backed by a plain ArrayBuffer
@@ -114,10 +140,44 @@ export async function keyedLocalpartForWebId(
     false,
     ['sign'],
   );
-  return localpartOf(await globalThis.crypto.subtle.sign('HMAC', cryptoKey, data));
+  return globalThis.crypto.subtle.sign('HMAC', cryptoKey, new Uint8Array(data));
 }
 
-/** True for MXIDs inside the appservice's exclusive subject namespace. */
+/**
+ * `keyed` mode relay identity localpart: HMAC-SHA256(key, `relay:` + canonical
+ * WebID). Server-side only.
+ * @internal Not part of the package entry.
+ */
+export async function keyedRelayLocalpartForWebId(
+  webId: string,
+  key: Uint8Array,
+): Promise<string> {
+  return relayLocalpartOf(await hmac(key, relayInput(webId)));
+}
+
+const RELAY_LOCALPART = new RegExp(`^${RELAY_LOCALPART_PREFIX}[a-z2-7]{${LOCALPART_HASH_CHARS}}$`);
+
+/** True for a relay identity localpart (`p_r_<26 base32>`), on any server. */
+export function isRelayIdentityLocalpart(localpart: unknown): boolean {
+  return typeof localpart === 'string' && RELAY_LOCALPART.test(localpart);
+}
+
+/**
+ * True for a relay identity MXID on `serverName`. Only the appservice can act
+ * as one (exclusive namespace, never signed in), so its author stamp is as
+ * trustworthy as the bot's.
+ */
+export function isRelayIdentityMxid(mxid: unknown, serverName: string): boolean {
+  if (typeof mxid !== 'string' || typeof serverName !== 'string' || !serverName) return false;
+  const suffix = `:${serverName}`;
+  if (!mxid.startsWith('@') || !mxid.endsWith(suffix)) return false;
+  return isRelayIdentityLocalpart(mxid.slice(1, -suffix.length));
+}
+
+/**
+ * True for a person's main MXID (`@p_<26 base32>:<server>`). Main ids only:
+ * a relay identity (`@p_r_…`) is not one; use `isRelayIdentityMxid`.
+ */
 export function isSubjectMxid(mxid: string, serverName: string): boolean {
   return new RegExp(
     `^@${LOCALPART_PREFIX}[a-z2-7]{${LOCALPART_HASH_CHARS}}:${serverName.replace(/\./g, '\\.')}$`,
