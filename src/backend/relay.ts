@@ -3,7 +3,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { canonicalWebId } from '../mxid.js';
 import {
   accountDataPath,
-  DEFAULT_HOMESERVER_TIMEOUT_MS,
+  homeserverTimeout,
   DEFAULT_WEBID_ACCOUNT_DATA,
   homeserverCaller,
   type HsResult,
@@ -14,7 +14,14 @@ import {
   requireAsToken,
   serialized,
 } from './bridge.js';
-import { changedEventOf, DEFAULT_MATRIX_ACTOR_FIELD, DEFAULT_MAX_CONTENT_BYTES, eventShapeProblem, stampIdOf } from './enforcement.js';
+import {
+  changedEventOf,
+  DEFAULT_MATRIX_ACTOR_FIELD,
+  DEFAULT_MAX_CONTENT_BYTES,
+  eventShapeProblem,
+  hasKeyAtAnyDepth,
+  stampIdOf,
+} from './enforcement.js';
 import type { MatrixBridgeConfig } from './identity.js';
 import { matrixMxidFor, relayMxidFor } from './mxid.js';
 
@@ -157,8 +164,8 @@ const levelQueues = new Map<string, Promise<unknown>>(); // one levels write per
 type Path = MatrixRelayIdentitySendResult['via'];
 // Per txn: the event it was used for, and the sender chosen before the send.
 const paths = new Map<string, { path: Path; eventType: string; target: string | undefined }>();
-// Continuwuity deduplicates send txnIds per sender, not redactions: a redaction in flight is shared.
-const redactions = new Map<string, { target: string | undefined; attempt: Promise<MatrixRelayIdentitySendResult> }>();
+// A call in flight per txn is shared, so two at once can never pick different senders.
+const inFlight = new Map<string, { eventType: string; target: string | undefined; attempt: Promise<MatrixRelayIdentitySendResult> }>();
 
 async function botMxid(hsTarget: HsTarget): Promise<string> {
   const known = bots.get(hsTarget.token);
@@ -407,14 +414,19 @@ async function membershipOf(hsTarget: HsTarget, roomId: string, ra: string): Pro
 
 async function askMayJoin(ctx: RelayContext): Promise<void> {
   let allowed: unknown;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     // A hung host check must not hold this room and identity's queue.
     allowed = await Promise.race([
       ctx.options.mayJoin({ webId: ctx.webId, roomId: ctx.roomId, relayMxid: ctx.ra }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('mayJoin timed out')), ctx.hsTarget.timeoutMs).unref?.()),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('mayJoin timed out')), homeserverTimeout(ctx.hsTarget.timeoutMs));
+      }),
     ]);
   } catch (cause) {
     throw forbidden('the host membership check failed', 'invite', cause);
+  } finally {
+    clearTimeout(timer);
   }
   if (allowed !== true) throw forbidden('the host does not allow it in this room', 'invite');
 }
@@ -522,6 +534,8 @@ function validate(input: MatrixRelayIdentitySend, options: MatrixRelayIdentityOp
   const stampId = stampIdOf(content, field);
   if (eventType !== REDACTION && !stampId) throw invalid(`content needs the author stamp (${field})`);
   if (content[field] !== undefined && !stampId) throw invalid(`the author stamp (${field}) needs an id`);
+  const { [field]: _stamp, ...rest } = content;
+  if (hasKeyAtAnyDepth(rest, field)) throw invalid(`an author stamp (${field}) may only be at the top of the content`);
   return { webId, target: changed, stampId };
 }
 
@@ -539,7 +553,7 @@ export async function sendAsRelayIdentity(
   const checked = validate(input, options, config);
   const hsTarget: HsTarget = {
     token: requireAsToken(config, (message) => new MatrixRelayIdentityError('not-configured', message)),
-    timeoutMs: config.homeserverTimeoutMs ?? DEFAULT_HOMESERVER_TIMEOUT_MS,
+    timeoutMs: homeserverTimeout(config.homeserverTimeoutMs),
   };
   const ra = await relayMxidFor(checked.webId, config);
   const ctx: RelayContext = { hsTarget, config, options, webId: checked.webId, roomId: input.roomId, ra, localpart: ra.slice(1, ra.indexOf(':')) };
@@ -548,18 +562,17 @@ export async function sendAsRelayIdentity(
     throw invalid("the author stamp names someone other than this person's WebID or main id");
   }
   const key = `${config.serverName}\n${input.roomId}\n${ra}\n${input.txnId}`;
-  if (input.eventType !== REDACTION) return send(ctx, input, checked.target, key);
-  const running = redactions.get(key);
+  const running = inFlight.get(key);
   if (running) {
-    if (running.target !== checked.target) throw invalid('this txnId was used for another event');
+    if (running.eventType !== input.eventType || running.target !== checked.target) throw invalid('this txnId was used for another event');
     return running.attempt;
   }
   const attempt = send(ctx, input, checked.target, key);
-  redactions.set(key, { target: checked.target, attempt });
+  inFlight.set(key, { eventType: input.eventType, target: checked.target, attempt });
   try {
     return await attempt;
   } finally {
-    if (redactions.get(key)?.attempt === attempt) redactions.delete(key);
+    if (inFlight.get(key)?.attempt === attempt) inFlight.delete(key);
   }
 }
 
@@ -650,7 +663,7 @@ export async function removeRelayIdentityFromRoom(
   }
   const hsTarget: HsTarget = {
     token: requireAsToken(config, (message) => new MatrixRelayIdentityError('not-configured', message)),
-    timeoutMs: config.homeserverTimeoutMs ?? DEFAULT_HOMESERVER_TIMEOUT_MS,
+    timeoutMs: homeserverTimeout(config.homeserverTimeoutMs),
   };
   const ra = await relayMxidFor(canonicalId, config);
   const key = `${roomId}\n${ra}`;
@@ -673,5 +686,5 @@ export async function removeRelayIdentityFromRoom(
 
 /** @internal Tests only: forget this process's caches. */
 export function resetRelayIdentityCachesForTests(): void {
-  for (const map of [bots, registered, displayNames, ready, exclusiveRuns, levelQueues, paths, redactions]) map.clear();
+  for (const map of [bots, registered, displayNames, ready, exclusiveRuns, levelQueues, paths, inFlight]) map.clear();
 }

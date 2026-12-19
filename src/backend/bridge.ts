@@ -7,8 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { matrixLocalpartFor, type MatrixIdDerivationConfig } from './mxid.js';
 
-export const isRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+export { isRecord } from './record.js';
 
 /** Account-data type storing the subject's WebID on a Matrix account. */
 export const DEFAULT_WEBID_ACCOUNT_DATA = 'cm.linked.webid';

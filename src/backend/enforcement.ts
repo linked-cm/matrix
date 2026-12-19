@@ -1,5 +1,5 @@
-import { isRelayIdentityMxid } from '../mxid.js';
-import { isRecord } from './bridge.js';
+import { isRelayIdentityLocalpart, isRelayIdentityMxid } from '../mxid.js';
+import { isRecord } from './record.js';
 import type {
   MatrixSessionRequest,
   MatrixSessionResponse,
@@ -125,7 +125,7 @@ function hasIdentityKey(record: Record<string, unknown>): boolean {
 }
 
 /** Whether `key` is an own property of any object nested in `value` (iterative: no stack depth limit). */
-function hasKeyAtAnyDepth(value: unknown, key: string): boolean {
+export function hasKeyAtAnyDepth(value: unknown, key: string): boolean {
   const pending: unknown[] = [value];
   while (pending.length) {
     const next = pending.pop();
@@ -413,7 +413,13 @@ export function createModeratedRoomPowerLevels(
     );
   }
   const users: Record<string, number> = { [options.relayUserId]: relayLevel };
-  for (const id of options.memberUserIds ?? []) users[id] = memberLevel;
+  for (const id of options.memberUserIds ?? []) {
+    // A relay identity at the member level would read as muted; it gets its level when it first posts.
+    if (isRelayIdentityLocalpart(id.slice(1).split(':')[0])) {
+      throw new Error('createModeratedRoomPowerLevels: relay identities are not members; leave them out');
+    }
+    users[id] = memberLevel;
+  }
   for (const id of options.administratorUserIds ?? []) users[id] = relayLevel;
   return {
     users,

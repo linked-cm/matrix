@@ -1107,3 +1107,46 @@ describe('shared redaction attempts, host check timeout, recorder cache', () => 
     expect(hs.requests.filter((r) => r.path === '/register')).toHaveLength(1);
   });
 });
+
+describe('final review items', () => {
+  it('a homeserverTimeoutMs of 0, negative or NaN falls back to the default (control: a slow but answering mayJoin is allowed)', async () => {
+    for (const homeserverTimeoutMs of [0, -5, Number.NaN]) {
+      resetRelayIdentityCachesForTests();
+      const { room } = setup();
+      const slow = { mayJoin: () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 5)) };
+      expect((await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), { ...config, homeserverTimeoutMs }, slow)).sender).toBe(RA);
+      expect(room.events).toHaveLength(1);
+    }
+  });
+
+  it('a nested author stamp (inside m.new_content) is invalid before any call (control: top-level only)', async () => {
+    const { hs, room } = setup();
+    const original = await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), config, allow);
+    const edit = (nested: Record<string, unknown>) => ({
+      ...post(ALICE, A, '* y', 't2'),
+      content: {
+        body: '* y',
+        'm.new_content': { body: 'y', ...nested },
+        'm.relates_to': { rel_type: 'm.replace', event_id: original.eventId },
+        [ACTOR]: { id: A },
+      },
+    });
+    const before = hs.requests.length;
+    await expect(sendAsRelayIdentity(edit({ [ACTOR]: { id: B } }), config, allow)).rejects.toMatchObject({ kind: 'invalid' });
+    expect(hs.requests.length).toBe(before);
+    expect((await sendAsRelayIdentity(edit({}), config, allow)).sender).toBe(RA);
+    expect(room.events).toHaveLength(2);
+  });
+
+  it('two calls at once with one txnId share one attempt (control: another event under that txnId is invalid)', async () => {
+    const { room } = setup();
+    const [a, b, c] = await Promise.allSettled([
+      sendAsRelayIdentity(post(ALICE, A, 'x', 'T'), config, allow),
+      sendAsRelayIdentity(post(ALICE, A, 'x', 'T'), config, allow),
+      sendAsRelayIdentity({ ...post(ALICE, A, '', 'T'), eventType: 'm.reaction', content: { [ACTOR]: { id: A } } }, config, allow),
+    ]);
+    expect(b).toEqual(a);
+    expect(c).toMatchObject({ status: 'rejected', reason: { kind: 'invalid' } });
+    expect(room.events).toHaveLength(1);
+  });
+});
