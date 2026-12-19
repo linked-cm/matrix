@@ -1,3 +1,4 @@
+import { createModeratedRoomPowerLevels } from '../src/backend/enforcement.js';
 import { baseHomeserver, json, SERVER, type FakeRequest } from './fakeHomeserver.js';
 
 /**
@@ -146,14 +147,9 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
     room(roomId: string, levels: Record<string, any> = {}) {
       const room: FakeRoom = {
         levels: {
-          users: {},
-          users_default: 0,
-          events_default: 50,
-          state_default: 100,
-          invite: 100,
-          kick: 100,
-          ban: 100,
-          redact: 100,
+          ...createModeratedRoomPowerLevels({ relayUserId: BOT }),
+          users: {}, // room v12: the creator is not listed
+          // What Continuwuity adds to a created room's levels.
           events: { 'm.room.power_levels': 100, 'm.room.tombstone': 150 },
           notifications: { room: 100 },
           ...levels,

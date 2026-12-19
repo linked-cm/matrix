@@ -1,4 +1,5 @@
 /** Relay identities, SERVER-ONLY. See docs/relay-identities.md. */
+import { isDeepStrictEqual as same } from 'node:util';
 import { canonicalWebId } from '../mxid.js';
 import {
   accountDataPath,
@@ -13,7 +14,7 @@ import {
   requireAsToken,
   serialized,
 } from './bridge.js';
-import { changedEventOf, DEFAULT_MATRIX_ACTOR_FIELD } from './enforcement.js';
+import { changedEventOf, DEFAULT_MATRIX_ACTOR_FIELD, DEFAULT_MAX_CONTENT_BYTES, eventShapeProblem, stampIdOf } from './enforcement.js';
 import type { MatrixBridgeConfig } from './identity.js';
 import { matrixMxidFor, relayMxidFor } from './mxid.js';
 
@@ -114,7 +115,7 @@ const EVENT_ENVELOPE_BYTES = 4_096;
 /** Rewrites onto a levels write that landed in between before giving up. */
 const MAX_LEVEL_WRITES = 3;
 /** As `createMatrixEnforcedSendHandler`'s default `maxContentBytes`. */
-const MAX_CONTENT_BYTES = 64 * 1024;
+const MAX_CONTENT_BYTES = DEFAULT_MAX_CONTENT_BYTES;
 const MAX_REMEMBERED = 10_000;
 const POWER_LEVELS = 'm.room.power_levels';
 const REDACTION = 'm.room.redaction';
@@ -145,17 +146,6 @@ const call = homeserver.call;
 const refused = (step: MatrixRelayIdentityStep, result: Pick<HsResult, 'status' | 'json'>, kind?: MatrixRelayIdentityErrorKind) =>
   homeserver.refused(step, result, kind);
 
-/** JSON with object keys sorted, for comparing two contents. */
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  if (isRecord(value)) {
-    return `{${Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
-      .join(',')}}`;
-  }
-  return value === undefined ? 'undefined' : JSON.stringify(value);
-}
 
 // ── process-local state ─────────────────────────────────────────────────────
 const bots = new Map<string, string>(); // as_token → bot MXID
@@ -223,7 +213,7 @@ type LevelPlan<T> = { done: T } | { write: Record<string, unknown>; result: T; e
 function applyChange(target: Record<string, unknown>, from: Record<string, unknown>, to: Record<string, unknown>): Record<string, unknown> {
   const out = { ...target };
   for (const key of new Set([...Object.keys(from), ...Object.keys(to)])) {
-    if (canonical(from[key]) === canonical(to[key])) continue;
+    if (same(from[key], to[key])) continue;
     if (isRecord(from[key]) && isRecord(to[key]) && isRecord(out[key])) out[key] = applyChange(out[key], from[key], to[key]);
     else if (own(to, key)) out[key] = to[key];
     else delete out[key];
@@ -263,7 +253,7 @@ function rewriteLevels<T>(
       const replaced = written.json?.unsigned?.prev_content;
       if (!isRecord(replaced)) {
         console.warn('[matrix:relay] the homeserver did not say which power levels a write replaced; not verified');
-      } else if (canonical(replaced) !== canonical(current)) {
+      } else if (!same(replaced, current)) {
         // Someone wrote `replaced` over `current`, and ours replaced it: keep their change.
         theirs = parseLevels(applyChange(theirs.content, current, replaced), written);
         if (givingUp) {
@@ -466,8 +456,7 @@ async function ensureRelayIdentity(
 
 /** A bot-sent original is the caller's only when its author stamp names them. */
 async function stampedByCaller(ctx: RelayContext, content: unknown): Promise<boolean> {
-  const stamp = isRecord(content) ? content[ctx.options.actorContentField ?? DEFAULT_MATRIX_ACTOR_FIELD] : undefined;
-  const id = isRecord(stamp) && typeof stamp.id === 'string' ? stamp.id : undefined;
+  const id = stampIdOf(content, ctx.options.actorContentField);
   return !!id && (sameWebId(id, ctx.webId) || id === (await matrixMxidFor(ctx.webId, ctx.config)));
 }
 
@@ -513,10 +502,9 @@ function validate(input: MatrixRelayIdentitySend, options: MatrixRelayIdentityOp
   if (!isRecord(input)) throw invalid('input is required');
   const webId = checkWebIdRoom(input.webId, input.roomId, config);
   const { eventType, content, txnId, displayName } = input;
-  if (typeof eventType !== 'string' || !eventType.trim() || eventType.length > 255) throw invalid('eventType is required');
-  if (!isRecord(content)) throw invalid('content must be an object');
-  if (bytes(content) > MAX_CONTENT_BYTES) throw invalid(`content is over ${MAX_CONTENT_BYTES} bytes`);
-  if (typeof txnId !== 'string' || !txnId || txnId.length > 255) throw invalid('txnId is required');
+  const problem = eventShapeProblem({ roomId: input.roomId, eventType, content, transactionId: txnId }, MAX_CONTENT_BYTES);
+  if (problem) throw invalid(problem);
+  if (!txnId) throw invalid('txnId is required');
   if (displayName !== undefined && typeof displayName !== 'string') throw invalid('displayName must be a string');
   if (!isRecord(options) || typeof options.mayJoin !== 'function') throw invalid('options.mayJoin is required');
   if (typeof config.recordRelayIdentity !== 'function') {
@@ -531,10 +519,9 @@ function validate(input: MatrixRelayIdentitySend, options: MatrixRelayIdentityOp
   const changed = changedEventOf({ eventType, content });
   if (changed === null) throw invalid('an edit or redaction needs its target event id');
   const field = options.actorContentField ?? DEFAULT_MATRIX_ACTOR_FIELD;
-  const stamp = content[field];
-  const stampId = isRecord(stamp) && typeof stamp.id === 'string' && stamp.id ? stamp.id : undefined;
+  const stampId = stampIdOf(content, field);
   if (eventType !== REDACTION && !stampId) throw invalid(`content needs the author stamp (${field})`);
-  if (stamp !== undefined && !stampId) throw invalid(`the author stamp (${field}) needs an id`);
+  if (content[field] !== undefined && !stampId) throw invalid(`the author stamp (${field}) needs an id`);
   return { webId, target: changed, stampId };
 }
 

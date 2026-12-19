@@ -12,7 +12,8 @@ import { resetRelayIdentityCachesForTests } from '../src/backend/relay.js';
 /**
  * Live check against a local Continuwuity (opt-in, never in CI):
  *
- *   MATRIX_LIVE_RELAY=1 npx vitest run tests/relayIdentity.live.test.ts
+ *   MATRIX_LIVE_RELAY=1 MATRIX_LIVE_REGISTRATION=<appservice registration yaml> \
+ *     npx vitest run tests/relayIdentity.live.test.ts
  *
  * The appservice token is read here from the registration file and never
  * printed. Test accounts use the `p_zz_` prefix (the poster's relay identity is
@@ -21,9 +22,13 @@ import { resetRelayIdentityCachesForTests } from '../src/backend/relay.js';
  */
 const LIVE = process.env.MATRIX_LIVE_RELAY === '1';
 const HS = process.env.MATRIX_LIVE_HS_URL ?? 'http://127.0.0.1:4148';
-const REGISTRATION =
-  process.env.MATRIX_LIVE_REGISTRATION ??
-  '/Volumes/LIGHT/create-now/projects/serve-earth-serve_community-serve_community/change-1/infra/matrix/serve-appservice.yaml';
+const REGISTRATION = process.env.MATRIX_LIVE_REGISTRATION;
+const SKIP_REASON = !LIVE
+  ? ' (skipped: set MATRIX_LIVE_RELAY=1 to run)'
+  : !REGISTRATION
+    ? ' (skipped: set MATRIX_LIVE_REGISTRATION to the appservice registration yaml)'
+    : '';
+if (LIVE && !REGISTRATION) console.warn(`[relay live test]${SKIP_REASON}`);
 
 const POSTER = 'https://relay-live.serve.test/p_zz/poster#me';
 const IGNORER = 'p_zz_relay_ignorer';
@@ -74,9 +79,9 @@ async function messages(user: string) {
   return res.json.chunk as { event_id: string; sender: string; type: string }[];
 }
 
-describe.skipIf(!LIVE)('relay identities on the local homeserver', () => {
+describe.skipIf(SKIP_REASON !== '')(`relay identities on the local homeserver${SKIP_REASON}`, () => {
   beforeAll(async () => {
-    const yaml = readFileSync(REGISTRATION, 'utf8');
+    const yaml = readFileSync(REGISTRATION!, 'utf8');
     token = yaml.match(/^as_token:\s*"([^"]+)"/m)?.[1] ?? '';
     expect(token).not.toBe('');
     process.env.MATRIX_AS_TOKEN = token;

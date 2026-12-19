@@ -9,10 +9,10 @@
  * user-scoped access token.
  */
 import {
+  accountDataPath,
   bridgeTarget,
   DEFAULT_WEBID_ACCOUNT_DATA,
   homeserverCaller,
-  homeserverTimeout,
   hs,
   HS_URL,
   MatrixBridgeError,
@@ -85,10 +85,6 @@ export interface MatrixBridgeConfig extends MatrixIdDerivationConfig {
   homeserverTimeoutMs?: number;
 }
 
-
-/** A request signal only when the host set `homeserverTimeoutMs`: main-account calls are unchanged otherwise. */
-const timeoutSignal = (config: MatrixBridgeConfig) =>
-  config.homeserverTimeoutMs === undefined ? {} : { signal: AbortSignal.timeout(homeserverTimeout(config.homeserverTimeoutMs)) };
 
 /** What BROWSERS should dial: the public domain when fronted by Caddy
  *  (staging/prod), else the loopback that local dev genuinely exposes. */
@@ -181,33 +177,25 @@ async function mintSession(
   // WebID on the Matrix account: chat identity resolves back to linked data.
   // Account data is per-user server-side storage; the write is idempotent and
   // non-fatal (profile sugar, not a safety property).
-  await fetch(
-    `${HS_URL()}/_matrix/client/v3/user/${encodeURIComponent(mxid)}/account_data/${encodeURIComponent(config.webIdAccountDataType ?? DEFAULT_WEBID_ACCOUNT_DATA)}`,
-    {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-      },
-      ...timeoutSignal(config),
-      body: JSON.stringify({ webId }),
-    },
+  await hs(
+    accountDataPath(mxid, config.webIdAccountDataType ?? DEFAULT_WEBID_ACCOUNT_DATA),
+    { webId },
+    accessToken,
+    '',
+    'PUT',
+    config.homeserverTimeoutMs,
   ).catch(() => {});
 
   // Human display name on the puppet (authors otherwise render as raw MXIDs).
   // Cosmetic, never identity: the MXID stays the opaque anchor.
   if (displayName?.trim()) {
-    await fetch(
-      `${HS_URL()}/_matrix/client/v3/profile/${encodeURIComponent(mxid)}/displayname`,
-      {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        ...timeoutSignal(config),
-        body: JSON.stringify({ displayname: displayName.trim() }),
-      },
+    await hs(
+      `/profile/${encodeURIComponent(mxid)}/displayname`,
+      { displayname: displayName.trim() },
+      accessToken,
+      '',
+      'PUT',
+      config.homeserverTimeoutMs,
     ).catch(() => {});
   }
 

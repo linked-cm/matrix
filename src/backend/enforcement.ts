@@ -7,6 +7,8 @@ import type {
 } from './routes.js';
 
 export const DEFAULT_MATRIX_ACTOR_FIELD = 'cm.linked.actor';
+/** @internal The enforced send route's default `maxContentBytes`. */
+export const DEFAULT_MAX_CONTENT_BYTES = 64 * 1024;
 
 export interface MatrixLogicalActor {
   /** Stable application identity (normally an MXID resolved from the verified WebID). */
@@ -137,36 +139,49 @@ function hasKeyAtAnyDepth(value: unknown, key: string): boolean {
   return false;
 }
 
+/** The id of the relay's author stamp in `content`, if it has one. */
+export function stampIdOf(content: unknown, field: string = DEFAULT_MATRIX_ACTOR_FIELD): string | undefined {
+  const stamp = isRecord(content) ? content[field] : undefined;
+  return isRecord(stamp) && typeof stamp.id === 'string' && stamp.id ? stamp.id : undefined;
+}
+
+/**
+ * What is wrong with an outbound event's shape, or `undefined`: shared by the
+ * enforced send route and `sendAsRelayIdentity`.
+ * @internal Not part of the package entry.
+ */
+export function eventShapeProblem(
+  event: { roomId?: unknown; eventType?: unknown; content?: unknown; transactionId?: unknown },
+  maxContentBytes: number
+): string | undefined {
+  const { roomId, eventType, content, transactionId } = event;
+  if (typeof roomId !== 'string' || !roomId.startsWith('!') || roomId.length > 512) return 'roomId is not a room id';
+  if (typeof eventType !== 'string' || !eventType.trim() || eventType.length > 255) return 'eventType is required';
+  if (!isRecord(content)) return 'content must be an object';
+  if (transactionId !== undefined && (typeof transactionId !== 'string' || transactionId.length > 255)) {
+    return 'transactionId is not a transaction id';
+  }
+  try {
+    if (new TextEncoder().encode(JSON.stringify(content)).byteLength > maxContentBytes) return `content is over ${maxContentBytes} bytes`;
+  } catch {
+    return 'content is not JSON';
+  }
+  return undefined;
+}
+
 function parseEvent(
   body: unknown,
   maxContentBytes: number,
   actorContentField: string
 ): Omit<MatrixOutboundEvent, 'callerId' | 'actor'> | null {
   if (!isRecord(body) || hasIdentityKey(body)) return null;
-  const { roomId, eventType, content, transactionId } = body;
-  if (
-    typeof roomId !== 'string' ||
-    !roomId.startsWith('!') ||
-    roomId.length > 512 ||
-    typeof eventType !== 'string' ||
-    !eventType.trim() ||
-    eventType.length > 255 ||
-    !isRecord(content) ||
-    (transactionId !== undefined &&
-      (typeof transactionId !== 'string' || transactionId.length > 255))
-  ) {
-    return null;
-  }
-  try {
-    if (
-      new TextEncoder().encode(JSON.stringify(content)).byteLength >
-      maxContentBytes
-    ) {
-      return null;
-    }
-  } catch {
-    return null;
-  }
+  if (eventShapeProblem(body, maxContentBytes)) return null;
+  const { roomId, eventType, content, transactionId } = body as {
+    roomId: string;
+    eventType: string;
+    content: Record<string, unknown>;
+    transactionId?: string;
+  };
   // Only the relay stamps an actor. A stamp anywhere in the content, such as
   // inside an edit's `m.new_content`, is a client claiming someone's identity.
   if (hasKeyAtAnyDepth(content, actorContentField)) return null;
@@ -222,12 +237,8 @@ export function matrixEventActorOf(
     relays.has(sender) ||
     (typeof options.relayIdentityServer === 'string' &&
       isRelayIdentityMxid(sender, options.relayIdentityServer));
-  if (!trusted || !isRecord(event.content)) return sender;
-  const stamp =
-    event.content[options.actorContentField ?? DEFAULT_MATRIX_ACTOR_FIELD];
-  return isRecord(stamp) && typeof stamp.id === 'string' && stamp.id
-    ? stamp.id
-    : sender;
+  if (!trusted) return sender;
+  return stampIdOf(event.content, options.actorContentField) ?? sender;
 }
 
 function failure(error: string, status = 403): MatrixEnforcementDecision {
@@ -281,7 +292,7 @@ export function createMatrixEnforcedSendHandler(
   }
   const actorContentField =
     options.actorContentField ?? DEFAULT_MATRIX_ACTOR_FIELD;
-  const maxContentBytes = options.maxContentBytes ?? 64 * 1024;
+  const maxContentBytes = options.maxContentBytes ?? DEFAULT_MAX_CONTENT_BYTES;
   const syntheticEventId =
     options.syntheticEventId ??
     (() => `$${crypto.randomUUID().replaceAll('-', '')}:relay`);
