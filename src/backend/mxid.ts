@@ -8,6 +8,7 @@
 import type { MatrixIdDerivation } from '../config.js';
 import {
   isRelayIdentityMxid,
+  isValidServerName,
   keyedLocalpartForWebId,
   keyedRelayLocalpartForWebId,
   localpartForWebId,
@@ -123,6 +124,9 @@ export async function matrixMxidFor(
   webId: string,
   config: MatrixIdDerivationConfig & { serverName: string },
 ): Promise<string> {
+  if (!isValidServerName(config?.serverName)) {
+    throw new Error('serverName must be a non-empty Matrix server name');
+  }
   return `@${await matrixLocalpartFor(webId, config)}:${config.serverName}`;
 }
 
@@ -149,6 +153,9 @@ export async function relayMxidFor(
   webId: string,
   config: MatrixIdDerivationConfig & { serverName: string },
 ): Promise<string> {
+  if (!isValidServerName(config?.serverName)) {
+    throw new Error('serverName must be a non-empty Matrix server name');
+  }
   const mxid = `@${await relayLocalpartFor(webId, config)}:${config.serverName}`;
   if (!isRelayIdentityMxid(mxid, config.serverName)) {
     throw new Error('relay identity derivation produced an unexpected id');

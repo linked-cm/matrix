@@ -77,5 +77,20 @@ describe('isRelayIdentityMxid', () => {
   it('a server name with regex characters is matched literally', () => {
     expect(isRelayIdentityMxid('@p_r_abcdefghijklmnopqrstuvwxyz:localhost:8448', 'localhost:8448')).toBe(true);
     expect(isRelayIdentityMxid('@p_r_abcdefghijklmnopqrstuvwxyz:a', 'a|b')).toBe(false);
+    expect(isSubjectMxid('@p_abcdefghijklmnopqrstuvwxyz:a', 'a|b')).toBe(false);
+    expect(isSubjectMxid('@p_abcdefghijklmnopqrstuvwxyz:[::1]:8448', '[::1]:8448')).toBe(true);
+  });
+
+  it('rejects bare scheme WebIDs, control chars, and whitespace in serverName', async () => {
+    await expect(relayMxidFor('http://', pub)).rejects.toThrow();
+    await expect(relayMxidFor('https:///', pub)).rejects.toThrow();
+    await expect(relayMxidFor('https://alice.example.org/me\n', pub)).rejects.toThrow();
+    await expect(relayMxidFor('https://alice.example.org/me', { serverName: 'chat.example.org\n' })).rejects.toThrow();
+    expect(isRelayIdentityMxid('@p_r_abcdefghijklmnopqrstuvwxyz:chat.example.org\n', 'chat.example.org\n')).toBe(false);
+    const { bridgeTarget } = await import('../src/backend/bridge.js');
+    for (const bad of ['chat/evil', 'chat?x', 'chat#x', 'chat@x', 'chat\\x', ':8448']) {
+      await expect(relayMxidFor('https://alice.example.org/me', { serverName: bad })).rejects.toThrow(/serverName/);
+      await expect(bridgeTarget('https://alice.example.org/me', { serverName: bad }, (m) => new Error(m))).rejects.toThrow(/serverName/);
+    }
   });
 });

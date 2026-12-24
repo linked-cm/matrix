@@ -148,4 +148,107 @@ describe('the session route ends a relay identity login an injected bridge minte
     expect(res2.code).toBe(200);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('rejects mixed relay options next to config, checks recordRelayIdentity with injected ensureSession, and rejects uppercase/padded RA MXIDs', async () => {
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId: () => webIds[0],
+        config: { serverName: SERVER, relayIdentities: true },
+        ensureSession: async () => relayIdentity,
+      }),
+    ).toThrow(/recordRelayIdentity/);
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId: () => webIds[0],
+        config: { serverName: SERVER },
+        relayIdentities: true,
+      }),
+    ).toThrow(/must be set inside `config`/);
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId: () => webIds[0],
+        config: { serverName: '' },
+        serverName: SERVER,
+      }),
+    ).toThrow(/serverName/);
+
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    for (const mxid of [relayIdentity.mxid.toUpperCase(), ` ${relayIdentity.mxid}`]) {
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+      const handler = createMatrixSessionHandler({
+        resolveWebId: () => webIds[0],
+        ensureSession: async () => ({ ...relayIdentity, mxid }),
+      });
+      const res = response();
+      await handler({ body: {} } as any, res);
+      expect(res.code).toBe(502);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+    fetchMock.mockClear();
+    const blankTok = createMatrixSessionHandler({
+      resolveWebId: () => webIds[0],
+      ensureSession: async () => ({ ...relayIdentity, accessToken: '   ' }),
+    });
+    const resBlank = response();
+    await blankTok({ body: {} } as any, resBlank);
+    expect(resBlank.code).toBe(502);
+    expect(fetchMock).not.toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  it('rejects flat ignore options beside config, blank enforcement.actorContentField, and strips CR/LF from refused RA logs', async () => {
+    for (const flat of [
+      { ignoredWebIdsFor: () => [] },
+      { managedIgnoresAccountDataType: 'cm.linked.custom' },
+    ]) {
+      expect(() =>
+        createMatrixSessionHandler({
+          resolveWebId: () => webIds[0],
+          config: { serverName: SERVER },
+          ...flat,
+        }),
+      ).toThrow(/must be set inside `config`/);
+    }
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId: () => webIds[0],
+        ensureSession: async () => relayIdentity,
+        enforcement: {
+          mode: 'relay',
+          policyId: 'pol',
+          sendRoute: '/api/send',
+          actorContentField: '   ',
+          assertActive: () => true,
+        },
+      }),
+    ).toThrow(/Matrix enforcement/);
+
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const handler = createMatrixSessionHandler({
+      resolveWebId: () => webIds[0],
+      ensureSession: async () => ({ ...relayIdentity, mxid: `${relayIdentity.mxid}\r\nforged`, accessToken: '' }),
+    });
+    const res = response();
+    await handler({ body: {} } as any, res);
+    expect(res.code).toBe(502);
+    expect(String(errSpy.mock.calls[0]?.[1] ?? '')).not.toMatch(/[\r\n]/);
+    errSpy.mockRestore();
+
+    // config: null with injected ensureSession still logs out a refused relay identity.
+    const errSpy2 = vi.spyOn(console, 'error').mockImplementation(() => {});
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+    const nullCfgHandler = createMatrixSessionHandler({
+      resolveWebId: () => webIds[0],
+      config: null as any,
+      ensureSession: async () => ({ ...relayIdentity, accessToken: 'tok-ra-leaked' }),
+    });
+    const resNull = response();
+    await nullCfgHandler({ body: {} } as any, resNull);
+    expect(resNull.code).toBe(502);
+    expect(resNull.body).toEqual({ error: 'matrix-session-refused' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    errSpy2.mockRestore();
+  });
 });

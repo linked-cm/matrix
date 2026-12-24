@@ -110,16 +110,19 @@ const MISSING_RESOLVER =
 const MIXED_DERIVATION =
   'createMatrixSessionHandler: idDerivation and idKey must be set inside `config` when `config` is given — flat idDerivation/idKey next to `config` would be ignored.';
 
+const MIXED_RELAY_OPTIONS =
+  'createMatrixSessionHandler: relayIdentities, recordRelayIdentity, homeserverTimeoutMs, ignoredWebIdsFor, and managedIgnoresAccountDataType must be set inside `config` when `config` is given — flat options next to `config` would be ignored.';
+
 const MISSING_BRIDGE =
   'createMatrixSessionHandler requires ensureSession or a MatrixBridgeConfig with serverName.';
 
 function bridgeConfigOf(
   options: MatrixSessionHandlerOptions
 ): MatrixBridgeConfig | undefined {
-  if (
-    typeof options.config?.serverName === 'string' &&
-    options.config.serverName.length > 0
-  ) {
+  if (options.config !== undefined) {
+    if (typeof options.config?.serverName !== 'string' || options.config.serverName.length === 0) {
+      return undefined;
+    }
     return options.config;
   }
   if (typeof options.serverName !== 'string' || options.serverName.length === 0)
@@ -210,9 +213,25 @@ export function createMatrixSessionHandler(
   ) {
     throw new Error(MIXED_DERIVATION);
   }
+  if (
+    options.config !== undefined &&
+    (options.relayIdentities !== undefined ||
+      options.recordRelayIdentity !== undefined ||
+      options.homeserverTimeoutMs !== undefined ||
+      options.ignoredWebIdsFor !== undefined ||
+      options.managedIgnoresAccountDataType !== undefined)
+  ) {
+    throw new Error(MIXED_RELAY_OPTIONS);
+  }
   const config = injected ? undefined : bridgeConfigOf(options);
   if (!injected && !config) throw new Error(MISSING_BRIDGE);
-  if (config && missingRelayRecorder(config)) {
+  const relayCheck =
+    config ??
+    options.config ?? {
+      relayIdentities: options.relayIdentities,
+      recordRelayIdentity: options.recordRelayIdentity,
+    };
+  if (missingRelayRecorder(relayCheck)) {
     throw new Error(`createMatrixSessionHandler: ${RELAY_RECORDER_REQUIRED}.`);
   }
   // Refuse to start in `keyed` mode without a valid key, whether or not
@@ -236,6 +255,8 @@ export function createMatrixSessionHandler(
       !enforcement.sendRoute.trim() ||
       (enforcement.allowDirectEncryptedRooms !== undefined &&
         typeof enforcement.allowDirectEncryptedRooms !== 'boolean') ||
+      (enforcement.actorContentField !== undefined &&
+        (typeof enforcement.actorContentField !== 'string' || !enforcement.actorContentField.trim())) ||
       typeof enforcement.assertActive !== 'function'
     ) {
       throw new Error(
@@ -277,19 +298,23 @@ export function createMatrixSessionHandler(
       // returns: end the login it minted before answering.
       if (
         typeof identity?.mxid === 'string' &&
-        isRelayIdentityLocalpart(localpartOfMxid(identity.mxid))
+        isRelayIdentityLocalpart(localpartOfMxid(identity.mxid.trim().toLowerCase()))
       ) {
+        const rawTimeout =
+          options.config ? options.config.homeserverTimeoutMs : options.homeserverTimeoutMs;
         const ended =
           typeof identity.accessToken === 'string' &&
+          identity.accessToken.trim().length > 0 &&
           (
-            await hs('/logout', {}, identity.accessToken, '', 'POST', homeserverTimeout(config?.homeserverTimeoutMs ?? options.config?.homeserverTimeoutMs ?? options.homeserverTimeoutMs)).catch(() => ({
+            await hs('/logout', {}, identity.accessToken, '', 'POST', homeserverTimeout(rawTimeout)).catch(() => ({
               ok: false,
             }))
           ).ok;
         if (!ended) {
           console.error(
             '[matrix:session] a refused relay-identity login could not be ended:',
-            identity.mxid
+            // eslint-disable-next-line no-control-regex
+            identity.mxid.replace(/[\r\n\u0000-\u001f\u007f]/g, ' ')
           );
         }
         return res.status(502).json({ error: 'matrix-session-refused' });

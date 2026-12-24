@@ -33,7 +33,7 @@ dispatch: async (event) => {
       roomId: event.roomId,
       eventType: event.eventType,
       content: event.content,
-      txnId: event.transactionId!, // required: without it the call is invalid; a retry must reuse it
+      txnId: event.transactionId!, // required by sendAsRelayIdentity (`transactionId` is optional on enforced send unless your host requires or mints it)
       displayName: event.actor.name,
     },
     { ...bridgeConfig, relayIdentities: true, recordRelayIdentity: host.recordRelayIdentity },
@@ -49,8 +49,9 @@ On a person's first post in a room, `sendAsRelayIdentity`:
    (`webIdAccountDataType`, as on main accounts) and calls
    `config.recordRelayIdentity(webId, relayMxid)`, so the host can map it back.
    That recorder is separate from `recordIdentity`, so a host keeping one
-   Matrix id per WebID never has its main id replaced. It is required (also by
-   the ignore paths and the session route when `relayIdentities` is on) and
+   Matrix id per WebID never has its main id replaced. It is required (by
+   `sendAsRelayIdentity`, the ignore paths, and `createMatrixSessionHandler`
+   when `relayIdentities` is on, including when `ensureSession` is injected) and
    fatal: a relay identity the host cannot resolve would be an unknown member
    of its rooms, outside its membership and age rules. `recordIdentity` stays
    non-fatal for main ids, where a mirror hiccup must not block a login.
@@ -68,8 +69,15 @@ resent, so a person removed while their post is in flight stays out.
 
 Levels: an entry at or below `users_default` is a mute and is never raised.
 An entry above it but below a risen send level is raised. A send level at or
-above the lowest of `state_default`, the power-levels level, `redact`, `kick`
-and `ban` is refused.
+above the lowest of `state_default`, `redact`, `kick`, `ban`, explicit
+`events` levels for sensitive state events (including `m.room.power_levels`,
+`m.room.join_rules`, `m.room.member`, `m.room.encryption`, `m.room.tombstone`,
+`m.room.history_visibility`, `m.room.server_acl`, `m.room.guest_access`,
+`m.room.name`, `m.room.topic`, `m.room.avatar`, `m.room.canonical_alias`,
+`m.room.pinned_events`, `m.room.third_party_invite`, `m.space.child`,
+`m.policy.rule.user`, `m.policy.rule.room`, `m.policy.rule.server`), explicit
+`invite` above `max(0, users_default)`, or explicit `notifications.room` is
+refused.
 
 Edits and redactions go as the original's sender: the person's relay identity,
 or the bot for older bot-sent events whose stamp names the caller
@@ -84,11 +92,13 @@ canonicalized `content`): reusing it for another event is `invalid`. A
 retry keeps the sender chosen first, and the homeserver deduplicates
 masqueraded sends per sender, so it lands once. Redactions are not
 deduplicated, so a redaction first checks whether its target is already
-redacted. Relay-identity requests, the host's `mayJoin` and `recordRelayIdentity`,
-the session route's logout of a refused relay identity, and ignore calls with
-`relayIdentities` on time out after `homeserverTimeoutMs` (default 10 s,
-capped at 2,147,483,647 ms); other main-account calls time out only when it
-is set.
+redacted. Relay-identity requests, the host's `mayJoin`, `recordRelayIdentity`, and
+`ignoredWebIdsFor`, the session route's logout of a refused relay identity, and
+ignore calls (plus session cleanup) with `relayIdentities` on time out after
+`homeserverTimeoutMs` (default 10 s; values above 2,147,483,647 ms are capped
+at 2,147,483,647 ms; non-positive, fractional, or non-finite values fall back
+to 10 s); non-timeout errors thrown or rejected by `ignoredWebIdsFor` propagate
+unchanged; other main-account calls time out only when it is set.
 
 ## Leaving a room
 
@@ -110,29 +120,38 @@ already named for someone still blocked stays named.
 Clients and the backend trust the stamp on a relay identity's event only when
 given `relayIdentityServer` (`createMatrixMessaging`, `useMatrixTransport`,
 `matrixEventActorOf`), and only for the exact shape on that server.
+`createModeratedRoomPowerLevels` rejects relay identities in `memberUserIds`,
+`relayUserId`, and `administratorUserIds`, and sets `notifications.room` to the
+relay level. `isRelayIdentityMxid` is exported from both the root entry and
+`@linked.cm/matrix/backend`.
 
 ## Limits
 
 - Membership is state, which the homeserver does not filter. A person still
   holds the relay identity's join and display name in shared rooms.
 - About 550–600 posters per room (depends on `serverName` length; 555 on a
-  16-char domain). A power-levels event must stay under 65,535 bytes
-  including the previous content. Past 30,000 bytes of `users`, or within 4 KB
-  of the event limit, a new post goes from the bot, stamped (`bot-room-full`,
-  with a warning), and is hidden on the client only (`hideIgnoredActors`).
+  16-char domain; longer domains lower the 30,000-byte `users` cap). A
+  power-levels event must stay under 65,535 bytes including the previous
+  content. Past 30,000 bytes of `users`, or within 4 KB of the event limit, a
+  new post goes from the bot, stamped (`bot-room-full`, with a warning), and is
+  hidden on the client only (`hideIgnoredActors`). Hosts running `keyed` mode
+  should stamp main MXIDs (not raw WebIDs) on `cm.linked.actor` so
+  `hideIgnoredActors` can match bot-fallback and older history client-side
+  without the HMAC key.
 - Older bot-sent history stays hidden on the client only.
 - Continuwuity still delivers an ignored relay identity's redaction events. They
   have no content and name events the person never received, and they are not
   unread.
 - Caches, ordering and retry memory are per process; run the relay from one
-  process. After a restart, or 10,000 sends later, a retry of a post whose
-  answer was lost may go by the other sender and land twice, and a retried
-  redaction of an older bot-sent post that already landed is `not-own-event`
-  (the redacted content no longer shows its author).
+  process. After a restart, or 10,000 distinct `txnId` keys later, a retry of a
+  post whose answer was lost may go by the other sender and land twice, and a
+  retried redaction of an older bot-sent post that already landed is
+  `not-own-event` (the redacted content no longer shows its author).
 - After three colliding writes, a fourth write restores the last replaced
   levels without this change and the call fails `refused`; if that restore
   also collides, the levels that could not be written back are logged.
-- In `keyed` mode only the server knows relay identities, so a person's own
-  client-side `ignoreAuthor` names the main id only.
+- A person's own client-side `ignoreAuthor` names the main id only (in both
+  `public` and `keyed` modes); use server-side `setMatrixIgnore` /
+  `reconcileMatrixIgnores` with `relayIdentities: true` to ignore both.
 - `relayIdentityServer` is safe only while the appservice namespace `@p_.*` is
   `exclusive: true`, so nobody else can register a relay-shaped id.

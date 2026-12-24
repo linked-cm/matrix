@@ -6,9 +6,33 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_MATRIX_NAMESPACE } from '../config.js';
+import { isValidServerName } from '../mxid.js';
 import { matrixLocalpartFor, type MatrixIdDerivationConfig } from './mxid.js';
 
-export { isRecord } from './record.js';
+export { isRecord, utf8JsonBytes } from '../enforcement.js';
+
+/** Error thrown when `withTimeout` exceeds its deadline. */
+export class HostTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HostTimeoutError';
+  }
+}
+
+/** Race `task` against a timeout so a hung host callback cannot stall a queue. */
+export async function withTimeout<T>(task: Promise<T> | T, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      task,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new HostTimeoutError(message)), homeserverTimeout(timeoutMs));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Account-data type storing the subject's WebID on a Matrix account. */
 export const DEFAULT_WEBID_ACCOUNT_DATA = DEFAULT_MATRIX_NAMESPACE.webIdAccountDataType;
@@ -91,7 +115,26 @@ export async function hs(
     ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(homeserverTimeout(timeoutMs)) }),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  const json: any = await res.json().catch(() => undefined);
+  let json: any;
+  if (typeof res.text === 'function') {
+    // Read body as text so AbortSignal TimeoutError and network failures propagate
+    // while non-JSON bodies (e.g. HTML proxy pages) still yield `json: undefined`.
+    const text = await res.text();
+    if (text) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = undefined;
+      }
+    }
+  } else {
+    try {
+      json = await res.json();
+    } catch (cause) {
+      if (!(cause instanceof SyntaxError)) throw cause;
+      json = undefined;
+    }
+  }
   return { ok: res.ok, status: res.status, json };
 }
 
@@ -101,11 +144,8 @@ export const DEFAULT_HOMESERVER_TIMEOUT_MS = 10_000;
 const MAX_HOMESERVER_TIMEOUT_MS = 2_147_483_647;
 
 export const homeserverTimeout = (timeoutMs: unknown): number =>
-  typeof timeoutMs === 'number' &&
-  Number.isSafeInteger(timeoutMs) &&
-  timeoutMs > 0 &&
-  timeoutMs <= MAX_HOMESERVER_TIMEOUT_MS
-    ? timeoutMs
+  typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && Number.isInteger(timeoutMs) && timeoutMs > 0
+    ? Math.min(timeoutMs, MAX_HOMESERVER_TIMEOUT_MS)
     : DEFAULT_HOMESERVER_TIMEOUT_MS;
 
 export type HsResult = { ok: boolean; status: number; json: any };
@@ -169,7 +209,7 @@ export class MatrixBridgeError<K extends string> extends Error {
 }
 
 /** The message when `relayIdentities` or `sendAsRelayIdentity` has no `recordRelayIdentity`. */
-export const RELAY_RECORDER_REQUIRED = 'relayIdentities needs recordRelayIdentity, so the host can resolve relay identities';
+export const RELAY_RECORDER_REQUIRED = 'relay identities require recordRelayIdentity, so the host can resolve relay identities';
 
 /** True when relay identities are on without the recorder they need. */
 export const missingRelayRecorder = (config: { relayIdentities?: boolean; recordRelayIdentity?: unknown }) =>
@@ -202,6 +242,9 @@ export async function bridgeTarget(
   config: MatrixIdDerivationConfig & { serverName: string; registrationPath?: string },
   notConfigured: (message: string) => Error,
 ): Promise<{ asToken: string; mxid: string }> {
+  if (!isValidServerName(config?.serverName)) {
+    throw new Error('serverName must be a non-empty Matrix server name');
+  }
   const asToken = requireAsToken(config, notConfigured);
   const localpart = await matrixLocalpartFor(webId, config);
   return { asToken, mxid: `@${localpart}:${config.serverName}` };
