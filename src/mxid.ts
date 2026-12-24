@@ -51,13 +51,31 @@ function base32(bytes: Uint8Array, chars: number): string {
   return out;
 }
 
+// eslint-disable-next-line no-control-regex
+const UNSAFE_SERVER_NAME = /\s|[\u0000-\u001f\u007f]/;
+const isValidServerName = (serverName: unknown): serverName is string =>
+  typeof serverName === 'string' && serverName.length > 0 && !UNSAFE_SERVER_NAME.test(serverName);
+
 /**
  * Canonicalize before hashing so trailing-slash drift can't fork identities.
  * @internal Exported for the backend; not part of the package entry.
  */
 export function canonicalWebId(webId: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(webId)) {
+    throw new Error('webId must be an absolute IRI');
+  }
   const trimmed = webId.trim();
   if (!/^https?:\/\//.test(trimmed)) {
+    throw new Error('webId must be an absolute IRI');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('webId must be an absolute IRI');
+  }
+  if (!parsed.hostname) {
     throw new Error('webId must be an absolute IRI');
   }
   return trimmed.replace(/\/+$/, '');
@@ -96,6 +114,7 @@ export async function localpartForWebId(webId: string): Promise<string> {
  * backend's `matrixMxidFor(webId, config)` instead.
  */
 export async function mxidForWebId(webId: string, serverName: string): Promise<string> {
+  if (!isValidServerName(serverName)) throw new Error('serverName must be a non-empty Matrix server name');
   return `@${await localpartForWebId(webId)}:${serverName}`;
 }
 
@@ -171,18 +190,21 @@ export function isRelayIdentityLocalpart(localpart: unknown): boolean {
  * trustworthy as the bot's.
  */
 export function isRelayIdentityMxid(mxid: unknown, serverName: string): boolean {
-  if (typeof mxid !== 'string' || typeof serverName !== 'string' || !serverName) return false;
+  if (typeof mxid !== 'string' || !isValidServerName(serverName)) return false;
   const suffix = `:${serverName}`;
   if (!mxid.startsWith('@') || !mxid.endsWith(suffix)) return false;
   return isRelayIdentityLocalpart(mxid.slice(1, -suffix.length));
 }
+
+const SUBJECT_LOCALPART = new RegExp(`^${LOCALPART_PREFIX}[a-z2-7]{${LOCALPART_HASH_CHARS}}$`);
 
 /**
  * True for a person's main MXID (`@p_<26 base32>:<server>`). Main ids only:
  * a relay identity (`@p_r_…`) is not one; use `isRelayIdentityMxid`.
  */
 export function isSubjectMxid(mxid: string, serverName: string): boolean {
-  return new RegExp(
-    `^@${LOCALPART_PREFIX}[a-z2-7]{${LOCALPART_HASH_CHARS}}:${serverName.replace(/\./g, '\\.')}$`,
-  ).test(mxid);
+  if (typeof mxid !== 'string' || !isValidServerName(serverName)) return false;
+  const suffix = `:${serverName}`;
+  if (!mxid.startsWith('@') || !mxid.endsWith(suffix)) return false;
+  return SUBJECT_LOCALPART.test(mxid.slice(1, -suffix.length));
 }

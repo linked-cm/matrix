@@ -148,4 +148,52 @@ describe('the session route ends a relay identity login an injected bridge minte
     expect(res2.code).toBe(200);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('rejects mixed relay options next to config, checks recordRelayIdentity with injected ensureSession, and rejects uppercase/padded RA MXIDs', async () => {
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId: () => webIds[0],
+        config: { serverName: SERVER, relayIdentities: true },
+        ensureSession: async () => relayIdentity,
+      }),
+    ).toThrow(/recordRelayIdentity/);
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId: () => webIds[0],
+        config: { serverName: SERVER },
+        relayIdentities: true,
+      }),
+    ).toThrow(/must be set inside `config`/);
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId: () => webIds[0],
+        config: { serverName: '' },
+        serverName: SERVER,
+      }),
+    ).toThrow(/serverName/);
+
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    for (const mxid of [relayIdentity.mxid.toUpperCase(), ` ${relayIdentity.mxid}`]) {
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+      const handler = createMatrixSessionHandler({
+        resolveWebId: () => webIds[0],
+        ensureSession: async () => ({ ...relayIdentity, mxid }),
+      });
+      const res = response();
+      await handler({ body: {} } as any, res);
+      expect(res.code).toBe(502);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+    fetchMock.mockClear();
+    const blankTok = createMatrixSessionHandler({
+      resolveWebId: () => webIds[0],
+      ensureSession: async () => ({ ...relayIdentity, accessToken: '   ' }),
+    });
+    const resBlank = response();
+    await blankTok({ body: {} } as any, resBlank);
+    expect(resBlank.code).toBe(502);
+    expect(fetchMock).not.toHaveBeenCalled();
+    err.mockRestore();
+  });
 });

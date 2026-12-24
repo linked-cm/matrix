@@ -226,4 +226,57 @@ describe('createModeratedRoomPowerLevels and relay identities', () => {
     expect(hasKeyAtAnyDepth(big, 'cm.linked.actor')).toBe(false);
     expect(hasKeyAtAnyDepth([...big, { 'cm.linked.actor': { id: 'x' } }], 'cm.linked.actor')).toBe(true);
   });
+
+  it('hardens createModeratedRoomPowerLevels, actorStampOf, isTrustedRelaySender, and eventShapeProblem', async () => {
+    const { createModeratedRoomPowerLevels, eventShapeProblem, changedEventOf, roomIdProblem } = await import('../src/backend/enforcement.js');
+    const { actorStampOf, isTrustedRelaySender } = await import('../src/enforcement.js');
+    const levels = createModeratedRoomPowerLevels({
+      relayUserId: '@relay:x',
+      memberUserIds: ['@p_abcdefghijklmnopqrstuvwxyz:x', '@relay:x'],
+    });
+    expect((levels.users as Record<string, number>)['@relay:x']).toBe(100);
+    expect(levels.notifications).toEqual({ room: 100 });
+    expect(() => createModeratedRoomPowerLevels({ relayUserId: '@p_r_abcdefghijklmnopqrstuvwxyz:x' })).toThrow();
+    expect(() => createModeratedRoomPowerLevels({ relayUserId: '@relay:x', memberUserIds: [' @p_r_abcdefghijklmnopqrstuvwxyz:x'] })).toThrow();
+    expect(() => createModeratedRoomPowerLevels({ relayUserId: '@relay:x', sendLevel: Number.NaN })).toThrow();
+    expect(actorStampOf({ 'cm.linked.actor': { id: '   ' } })).toBeUndefined();
+    expect(actorStampOf(Object.create({ 'cm.linked.actor': { id: '@spoof:x' } }))).toBeUndefined();
+    expect(isTrustedRelaySender('', new Set(['']))).toBe(false);
+    expect(roomIdProblem('!')).toBeDefined();
+    expect(eventShapeProblem({ roomId: '!r:x', eventType: 'm.room.message', content: {}, transactionId: '   ' }, 1024)).toBeDefined();
+    expect(changedEventOf({ eventType: 'm.room.redaction', content: { redacts: '   ' } })).toBeNull();
+    const { createMatrixEnforcedSendHandler } = await import('../src/backend/enforcement.js');
+    expect(() =>
+      createMatrixEnforcedSendHandler({
+        resolveWebId: () => 'https://id.example/a',
+        resolveActor: () => ({ id: '@a:x' }),
+        authorize: () => ({ allowed: true }),
+        resolveEventActor: () => '@a:x',
+        controls: [{ id: 'c1', evaluate: () => ({ allowed: true }) }],
+        dispatch: () => ({ eventId: '$e' }),
+        actorContentField: '   ',
+      }),
+    ).toThrow(/actorContentField/);
+    const handler = createMatrixEnforcedSendHandler({
+      resolveWebId: () => 'https://id.example/a',
+      resolveActor: () => ({ id: '@a:x' }),
+      authorize: () => ({ allowed: true }),
+      resolveEventActor: () => '@a:x',
+      controls: [{
+        id: 'mutator',
+        evaluate: (ev: any) => {
+          ev.content['m.relates_to'].event_id = '$bobs';
+          return { allowed: true };
+        },
+      }],
+      dispatch: () => ({ eventId: '$e' }),
+    });
+    let status = 0;
+    const res = { status(c: number) { status = c; return this; }, json() { return this; } };
+    await handler(
+      { body: { roomId: '!r:x', eventType: 'm.room.message', content: { body: '* x', 'm.relates_to': { rel_type: 'm.replace', event_id: '$mine' } } } },
+      res,
+    );
+    expect(status).toBe(400);
+  });
 });

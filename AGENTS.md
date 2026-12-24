@@ -20,7 +20,7 @@ See `serve-community` `docs/reports/2026-10-staging-signin-readiness.md` (rows A
 
 ## Relay identities
 
-`sendAsRelayIdentity` and `removeRelayIdentityFromRoom` (`src/backend/relay.ts`) are privileged server primitives: they act through the appservice as a person's relay identity, and invite, join and kick it. Pass only a WebID the host has authenticated (`sendAsRelayIdentity` takes the verified sender; never a WebID from a request body), and pass a `mayJoin` that applies the host's membership and safeguarding rules. See `docs/relay-identities.md`. Their caches and queues (and the ignore paths' queues) are per process: run them from one process.
+`sendAsRelayIdentity` and `removeRelayIdentityFromRoom` (`src/backend/relay.ts`) are privileged server primitives: they act through the appservice as a person's relay identity, and invite, join and kick it. Pass only a WebID the host has authenticated (`sendAsRelayIdentity` takes the verified sender; never a WebID from a request body), pass a `mayJoin` that applies the host's membership and safeguarding rules, and provide an idempotent `recordRelayIdentity` (required when `relayIdentities` is on, including in `createMatrixSessionHandler` with injected `ensureSession`). `createMatrixSessionHandler` also logs out and refuses any relay identity returned by an injected bridge. See `docs/relay-identities.md`. Their caches and queues (and the ignore paths' queues) are per process: run them from one process.
 
 ## Rules
 

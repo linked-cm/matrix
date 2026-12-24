@@ -16,8 +16,10 @@ export const BOT = `@relay:${SERVER}`;
 
 export interface FakeEvent {
   event_id: string;
+  room_id?: string;
   sender: string;
   type: string;
+  state_key?: string;
   content: Record<string, unknown>;
   redacts?: string;
 }
@@ -85,7 +87,7 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
       }
       if (rest === 'kick' && method === 'POST') {
         const now = room.members.get(body.user_id);
-        if (actor !== BOT || (now !== 'join' && now !== 'invite')) return json(403, { errcode: 'M_FORBIDDEN' });
+        if (actor !== BOT || (now !== 'join' && now !== 'invite' && now !== 'knock')) return json(403, { errcode: 'M_FORBIDDEN' });
         room.members.set(body.user_id, 'leave');
         return json(200, {});
       }
@@ -107,7 +109,7 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
         if (seen) return json(200, { event_id: seen });
         if (levelOf(room, actor) < required(room, type)) return json(403, { errcode: 'M_FORBIDDEN' });
         const event_id = `$e${++counter}`;
-        room.events.push({ event_id, sender: actor, type, content: structuredClone(body) });
+        room.events.push({ event_id, room_id: m[1], sender: actor, type, content: structuredClone(body) });
         room.txns.set(key, event_id);
         return json(200, { event_id });
       }
@@ -119,7 +121,8 @@ export function relayHomeserver(options: { delay?: boolean; whoami?: string } = 
           return json(403, { errcode: 'M_FORBIDDEN' });
         }
         const event_id = `$r${++counter}`;
-        room.events.push({ event_id, sender: actor, type: 'm.room.redaction', content: body, redacts: r[1] });
+        const content = typeof body?.reason === 'string' ? { reason: body.reason } : {};
+        room.events.push({ event_id, room_id: m[1], sender: actor, type: 'm.room.redaction', content, redacts: r[1] });
         if (target) {
           target.content = {};
           (target as any).unsigned = { redacted_because: { event_id, sender: actor, type: 'm.room.redaction' } };

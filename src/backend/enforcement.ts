@@ -1,5 +1,6 @@
 import { localpartOfMxid, isRelayIdentityLocalpart } from '../mxid.js';
 import { actorStampOf, isRecord, isTrustedRelaySender } from '../enforcement.js';
+import { utf8JsonBytes } from './bridge.js';
 import type {
   MatrixSessionRequest,
   MatrixSessionResponse,
@@ -165,7 +166,7 @@ const isSafeSegment = (value: string) =>
  * @internal Shared with the relay; not part of the package entry.
  */
 export function roomIdProblem(roomId: unknown): string | undefined {
-  return typeof roomId === 'string' && roomId.startsWith('!') && roomId.length <= 512 && isSafeSegment(roomId)
+  return typeof roomId === 'string' && roomId.startsWith('!') && roomId.length > 1 && roomId.length <= 512 && isSafeSegment(roomId)
     ? undefined
     : 'roomId is not a room id';
 }
@@ -184,11 +185,11 @@ export function eventShapeProblem(
   if (roomProblem) return roomProblem;
   if (typeof eventType !== 'string' || !eventType.trim() || eventType.length > 255 || !isSafeSegment(eventType)) return 'eventType is required';
   if (!isRecord(content)) return 'content must be an object';
-  if (transactionId !== undefined && (typeof transactionId !== 'string' || transactionId.length > 255 || !isSafePathValue(transactionId))) {
+  if (transactionId !== undefined && (typeof transactionId !== 'string' || !transactionId.trim() || transactionId.length > 255 || !isSafePathValue(transactionId))) {
     return 'transactionId is not a transaction id';
   }
   try {
-    if (new TextEncoder().encode(JSON.stringify(content)).byteLength > maxContentBytes) return `content is over ${maxContentBytes} bytes`;
+    if (utf8JsonBytes(content) > maxContentBytes) return `content is over ${maxContentBytes} bytes`;
   } catch {
     return 'content is not JSON';
   }
@@ -230,11 +231,11 @@ export function changedEventOf(
 ): string | null | undefined {
   if (event.eventType === 'm.room.redaction') {
     const redacts = event.content.redacts;
-    return typeof redacts === 'string' && redacts && isSafePathValue(redacts) ? redacts : null;
+    return typeof redacts === 'string' && redacts.trim().length > 0 && isSafePathValue(redacts) ? redacts : null;
   }
   const relation = event.content['m.relates_to'];
   if (isRecord(relation) && relation.rel_type === 'm.replace') {
-    return typeof relation.event_id === 'string' && relation.event_id && isSafePathValue(relation.event_id)
+    return typeof relation.event_id === 'string' && relation.event_id.trim().length > 0 && isSafePathValue(relation.event_id)
       ? relation.event_id
       : null;
   }
@@ -311,6 +312,12 @@ export function createMatrixEnforcedSendHandler(
       throw new Error(`duplicate Matrix enforcement control: ${control.id}`);
     ids.add(control.id);
   }
+  if (
+    options.actorContentField !== undefined &&
+    (typeof options.actorContentField !== 'string' || !options.actorContentField.trim())
+  ) {
+    throw new Error('createMatrixEnforcedSendHandler actorContentField must be a non-empty string');
+  }
   const actorContentField =
     options.actorContentField ?? DEFAULT_MATRIX_ACTOR_FIELD;
   const maxContentBytes = options.maxContentBytes ?? DEFAULT_MAX_CONTENT_BYTES;
@@ -339,7 +346,12 @@ export function createMatrixEnforcedSendHandler(
     if (!actor?.id?.trim()) {
       return res.status(503).json({ error: 'matrix-identity-unavailable' });
     }
-    const event: MatrixOutboundEvent = { callerId, actor, ...parsed };
+    const event: MatrixOutboundEvent = {
+      callerId,
+      actor,
+      ...parsed,
+      content: structuredClone(parsed.content),
+    };
     const targetId = changedEventOf(event);
     if (targetId === null) {
       return res.status(400).json({ error: 'invalid-matrix-event' });
@@ -396,6 +408,9 @@ export function createMatrixEnforcedSendHandler(
         .json({ error: decision.error ?? 'event-denied' });
     }
 
+    if (changedEventOf(event) !== targetId) {
+      return res.status(400).json({ error: 'invalid-matrix-event' });
+    }
     const relayed: MatrixOutboundEvent = {
       ...event,
       content: {
@@ -428,20 +443,38 @@ export function createModeratedRoomPowerLevels(
   const memberLevel = options.memberLevel ?? 0;
   const sendLevel = options.sendLevel ?? 50;
   const stateLevel = options.stateLevel ?? 100;
+  if (
+    !Number.isSafeInteger(relayLevel) ||
+    !Number.isSafeInteger(memberLevel) ||
+    !Number.isSafeInteger(sendLevel) ||
+    !Number.isSafeInteger(stateLevel)
+  ) {
+    throw new Error('moderated room levels must be safe integers');
+  }
   if (sendLevel <= memberLevel || relayLevel < sendLevel) {
     throw new Error(
       'moderated room levels must prevent members and permit the relay'
     );
   }
-  const users: Record<string, number> = { [options.relayUserId]: relayLevel };
+  const isRa = (id: string) => isRelayIdentityLocalpart(localpartOfMxid(id.trim().toLowerCase()));
+  if (isRa(options.relayUserId)) {
+    throw new Error('createModeratedRoomPowerLevels: relay identities cannot be the relay or administrators');
+  }
+  const users: Record<string, number> = {};
   for (const id of options.memberUserIds ?? []) {
     // A relay identity at the member level would read as muted; it gets its level when it first posts.
-    if (isRelayIdentityLocalpart(localpartOfMxid(id))) {
+    if (isRa(id)) {
       throw new Error('createModeratedRoomPowerLevels: relay identities are not members; leave them out');
     }
     users[id] = memberLevel;
   }
-  for (const id of options.administratorUserIds ?? []) users[id] = relayLevel;
+  for (const id of options.administratorUserIds ?? []) {
+    if (isRa(id)) {
+      throw new Error('createModeratedRoomPowerLevels: relay identities cannot be the relay or administrators');
+    }
+    users[id] = relayLevel;
+  }
+  users[options.relayUserId] = relayLevel;
   return {
     users,
     users_default: memberLevel,
@@ -451,5 +484,6 @@ export function createModeratedRoomPowerLevels(
     kick: relayLevel,
     ban: relayLevel,
     redact: relayLevel,
+    notifications: { room: relayLevel },
   };
 }

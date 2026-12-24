@@ -10,6 +10,7 @@ export function isTrustedRelaySender(
   relays: ReadonlySet<string>,
   relayIdentityServer?: string,
 ): boolean {
+  if (!sender) return false;
   return (
     relays.has(sender) ||
     (typeof relayIdentityServer === 'string' && isRelayIdentityMxid(sender, relayIdentityServer))
@@ -21,8 +22,8 @@ export function actorStampOf(
   content: unknown,
   field = 'cm.linked.actor',
 ): { id: string; name?: unknown } | undefined {
-  const stamp = isRecord(content) ? content[field] : undefined;
-  return isRecord(stamp) && typeof stamp.id === 'string' && stamp.id
+  const stamp = isRecord(content) && Object.hasOwn(content, field) ? content[field] : undefined;
+  return isRecord(stamp) && typeof stamp.id === 'string' && stamp.id.trim().length > 0
     ? (stamp as { id: string; name?: unknown })
     : undefined;
 }

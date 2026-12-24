@@ -146,4 +146,49 @@ describe('client with relayIdentityServer', () => {
     expect(view()).toEqual([{ id: '$a', author: RA, text: 'hello', edited: undefined }]);
     transport.stop();
   });
+
+  it('hideIgnoredActors hides RA-only ignores and WebID-stamped bot events (control: non-ignored user stays visible)', async () => {
+    const { mxidForWebId } = await import('../src/mxid.js');
+    const BOB_WEBID = 'https://id.example/bob';
+    const BOB_MXID = await mxidForWebId(BOB_WEBID, SERVER);
+    const CAROL_WEBID = 'https://id.example/carol';
+    const events = [
+      raw('$a', BOT, stamped(ALICE, 'alice ok')),
+      raw('$b_ra', RA, stamped(BOB_MXID, 'bob via ra')),
+      raw('$b_webid', BOT, stamped(BOB_WEBID, 'bob via bot webid')),
+      raw('$c_webid', BOT, stamped(CAROL_WEBID, 'carol via bot webid')),
+    ];
+    ignored = [RA, BOB_MXID];
+    const hidden = await open(MALLORY, events, { relayIdentityServer: SERVER, hideIgnoredActors: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hidden.view().map((m) => m.id)).toEqual(['$a', '$c_webid']);
+    hidden.transport.stop();
+  });
+
+  it('createMatrixMessaging honors session.enforcement.actorContentField when namespace.actorContentField is omitted', async () => {
+    const client = sdk.createClient({ baseUrl: HS, userId: ALICE, accessToken: 't', deviceId: 'D' });
+    const room = new sdk.Room(ROOM, client, ALICE);
+    room.currentState.setStateEvents([
+      new sdk.MatrixEvent({ type: 'm.room.power_levels', state_key: '', sender: BOT, room_id: ROOM, event_id: '$pl', content: { users: { [BOT]: 100 }, events_default: 50, users_default: 0 } }),
+      new sdk.MatrixEvent({ type: 'org.example.room', state_key: '', sender: BOT, room_id: ROOM, event_id: '$m', content: { tier: 'personal' } }),
+    ]);
+    const mapper = client.getEventMapper();
+    await room.addLiveEvents([mapper(raw('$x', RA, { msgtype: 'm.text', body: 'hi', 'org.custom.actor': { id: ALICE } }) as never)], { addToState: false } as never);
+    vi.spyOn(sdk.MatrixClient.prototype, 'getRooms').mockReturnValue([room]);
+    const transport = await createMatrixMessaging(
+      {
+        webId: 'https://id.example/me',
+        mxid: ALICE,
+        accessToken: 't',
+        deviceId: 'D',
+        homeserverUrl: HS,
+        enforcement: { mode: 'relay', policyId: 'pol', sendRoute: '/api/send', actorContentField: 'org.custom.actor' },
+      },
+      { serverName: SERVER, botUserIds: [BOT] },
+      { relayIdentityServer: SERVER },
+    );
+    transport.mutate(() => {});
+    expect(transport.messages(ROOM)[0]?.author.id).toBe(ALICE);
+    transport.stop();
+  });
 });

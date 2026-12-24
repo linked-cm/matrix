@@ -40,6 +40,7 @@ import {
   type MatrixEnforcementRequirement,
   type MatrixEnforcementSession,
 } from './enforcement.js';
+import { isRelayIdentityMxid, mxidForWebId } from './mxid.js';
 
 export interface MatrixSessionInfo {
   webId: string;
@@ -158,11 +159,34 @@ function snapshotRoom(
   config: MatrixNamespaceConfig,
   bots: Set<string>,
   ignored?: ReadonlySet<string>,
-  relayIdentityServer?: string
+  relayIdentityServer?: string,
+  webIdToMxid?: ReadonlyMap<string, string>,
+  onUnresolvedWebId?: (webId: string) => void,
+  myWebId?: string
 ): RoomSnapshot {
   const trusted: TrustedRelays = { bots, relayIdentityServer };
   const isIgnored = (sender: string) =>
     sender !== myMxid && !!ignored?.has(sender);
+  const isIgnoredActor = (sender: string, transportSender: string): boolean => {
+    if (isIgnored(sender)) return true;
+    // Checking transportSender is safe for relay identities because each RA belongs to one person.
+    if (
+      typeof relayIdentityServer === 'string' &&
+      isRelayIdentityMxid(transportSender, relayIdentityServer) &&
+      isIgnored(transportSender)
+    ) {
+      return true;
+    }
+    if (ignored && ignored.size > 0 && /^https?:\/\//i.test(sender) && sender !== myWebId) {
+      const derived = webIdToMxid?.get(sender);
+      if (derived === undefined) {
+        onUnresolvedWebId?.(sender);
+        return true; // Fail closed until public-mode WebCrypto derivation completes.
+      }
+      if (derived && isIgnored(derived)) return true;
+    }
+    return false;
+  };
   const state = room.currentState;
   const get = (type: string, key = '') => state?.getStateEvents?.(type, key);
   const marker = get(config.roomMarkerType)?.getContent?.();
@@ -172,7 +196,7 @@ function snapshotRoom(
     ?.getStateKey?.();
   const power = get('m.room.power_levels')?.getContent?.();
   const liveEvents = room.getLiveTimeline?.()?.getEvents?.() ?? [];
-  const mapped: TimelineItem[] = liveEvents.map((ev: any): TimelineItem => {
+  const mapped: Array<{ item: TimelineItem; transportSender: string }> = liveEvents.map((ev: any) => {
     const transportSender = ev.getSender?.() ?? '';
     // The event's OWN content, never the SDK's replacement: matrix-js-sdk
     // applies an m.replace whenever the transport senders match, which in a
@@ -189,18 +213,23 @@ function snapshotRoom(
       trusted
     );
     return {
-      id: ev.getId?.() ?? '',
-      sender,
-      senderName:
-        typeof actor?.name === 'string'
-          ? actor.name
-          : room.getMember?.(sender)?.name,
-      ts: ev.getTs?.() ?? 0,
-      type: ev.getType?.() ?? '',
-      content,
+      transportSender,
+      item: {
+        id: ev.getId?.() ?? '',
+        sender,
+        senderName:
+          typeof actor?.name === 'string'
+            ? actor.name
+            : room.getMember?.(sender)?.name,
+        ts: ev.getTs?.() ?? 0,
+        type: ev.getType?.() ?? '',
+        content,
+      },
     };
   });
-  const events = mapped.filter((item) => !isIgnored(item.sender));
+  const events: TimelineItem[] = mapped
+    .filter(({ item, transportSender }) => !isIgnoredActor(item.sender, transportSender))
+    .map(({ item }) => item);
   // When the homeserver bundles a latest m.replace whose own event fell outside
   // the live timeline window, include it as a TimelineItem so `toMessages` can
   // still apply own-edits while rejecting foreign ones by resolved actor.
@@ -231,7 +260,7 @@ function snapshotRoom(
       trusted
     );
     seenIds.add(bundled.event_id);
-    if (isIgnored(sender)) continue;
+    if (isIgnoredActor(sender, transportSender)) continue;
     events.push({
       id: bundled.event_id,
       sender,
@@ -283,7 +312,13 @@ export async function createMatrixMessaging(
   options: MatrixMessagingOptions = {}
 ): Promise<Messaging & { stop(): void }> {
   assertMatrixEnforcement(session, options.requireEnforcement);
-  const config = resolveMatrixNamespace(namespace);
+  const config = resolveMatrixNamespace(
+    namespace.actorContentField === undefined &&
+      typeof session.enforcement?.actorContentField === 'string' &&
+      session.enforcement.actorContentField.trim()
+      ? { ...namespace, actorContentField: session.enforcement.actorContentField }
+      : namespace
+  );
   const bots = new Set(config.botUserIds);
   const sdk = await import('matrix-js-sdk');
   // Fail FAST and loudly when the homeserver is unreachable from THIS
@@ -321,6 +356,26 @@ export async function createMatrixMessaging(
   let snapshotsById = new Map<string, RoomSnapshot>();
   const localEchoesByThread = new Map<string, TimelineItem[]>();
   const listeners = new Set<() => void>();
+  const webIdToMxid = new Map<string, string>();
+  const pendingWebIds = new Set<string>();
+  let stopped = false;
+
+  const resolveWebId = (webId: string) => {
+    if (stopped || pendingWebIds.has(webId) || webIdToMxid.has(webId)) return;
+    pendingWebIds.add(webId);
+    void mxidForWebId(webId, config.serverName).then(
+      (mxid) => {
+        pendingWebIds.delete(webId);
+        webIdToMxid.set(webId, mxid);
+        if (!stopped) reproject();
+      },
+      () => {
+        pendingWebIds.delete(webId);
+        webIdToMxid.set(webId, '');
+        if (!stopped) reproject();
+      }
+    );
+  };
 
   const reproject = () => {
     const ignored = options.hideIgnoredActors
@@ -335,7 +390,10 @@ export async function createMatrixMessaging(
           config,
           bots,
           ignored,
-          options.relayIdentityServer
+          options.relayIdentityServer,
+          webIdToMxid,
+          resolveWebId,
+          session.webId
         )
       );
     for (const room of rooms) {
@@ -712,6 +770,7 @@ export async function createMatrixMessaging(
       reproject();
     },
     stop: () => {
+      stopped = true;
       client.removeAllListeners();
       client.stopClient();
     },

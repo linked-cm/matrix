@@ -11,6 +11,7 @@
 import {
   accountDataPath,
   bridgeTarget,
+  DEFAULT_HOMESERVER_TIMEOUT_MS,
   DEFAULT_WEBID_ACCOUNT_DATA,
   homeserverCaller,
   hs,
@@ -177,7 +178,7 @@ async function mintSession(
     );
   }
   const accessToken = session.json.access_token as string;
-  const deviceId = session.json.device_id as string;
+  const deviceId = typeof session.json.device_id === 'string' && session.json.device_id ? session.json.device_id : undefined;
 
   // WebID on the Matrix account: chat identity resolves back to linked data.
   // Account data is per-user server-side storage; the write is idempotent and
@@ -222,19 +223,28 @@ async function mintSession(
       if (result.status === 'no-account') throw new Error('Matrix account missing after provisioning');
     } catch (cause) {
       // Never hand out a session whose ignores are not in place, and remove
-      // the device just minted so no unused token stays valid.
-      const removed = await hs(
-        `/devices/${encodeURIComponent(deviceId)}`,
-        {},
-        asToken,
-        `?user_id=${encodeURIComponent(mxid)}`,
-        'DELETE',
-        config.homeserverTimeoutMs,
-      ).catch((error: unknown) => ({ ok: false, status: 0, json: undefined, error }));
+      // the device just minted (or log out if device_id was omitted) so no unused token stays valid.
+      const cleanupTimeout = config.homeserverTimeoutMs ?? (config.relayIdentities === true ? DEFAULT_HOMESERVER_TIMEOUT_MS : undefined);
+      const removed = deviceId
+        ? await hs(
+            `/devices/${encodeURIComponent(deviceId)}`,
+            {},
+            asToken,
+            `?user_id=${encodeURIComponent(mxid)}`,
+            'DELETE',
+            cleanupTimeout,
+          ).catch((error: unknown) => ({ ok: false, status: 0, json: undefined, error }))
+        : await hs('/logout', {}, accessToken, '', 'POST', cleanupTimeout).catch((error: unknown) => ({
+            ok: false,
+            status: 0,
+            json: undefined,
+            error,
+          }));
       let leftover = '';
       if (!removed.ok) {
-        leftover = ` The new device ${deviceId} could not be removed (${(removed.json?.errcode ?? removed.status) || 'unreachable'}).`;
-        console.warn('[matrix:identity] refused session left a device:', deviceId, removed.json?.errcode ?? removed.status);
+        const label = deviceId ?? '(missing device_id)';
+        leftover = ` The new device ${label} could not be removed (${(removed.json?.errcode ?? removed.status) || 'unreachable'}).`;
+        console.warn('[matrix:identity] refused session left a device:', label, removed.json?.errcode ?? removed.status);
       }
       throw new Error(`Matrix session refused: the ignore list could not be applied.${leftover}`, { cause });
     }
@@ -244,7 +254,7 @@ async function mintSession(
     webId,
     mxid,
     accessToken,
-    deviceId,
+    deviceId: deviceId ?? '',
     // Browser-facing: server-side calls in this module keep using HS_URL().
     homeserverUrl: HS_PUBLIC_URL(),
   };

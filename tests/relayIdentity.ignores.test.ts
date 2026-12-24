@@ -153,4 +153,50 @@ describe('relayIdentities needs recordRelayIdentity', () => {
     hang = false;
     expect((await setMatrixIgnore(ALICE, BOB, true, base)).status).toBe('updated');
   });
+
+  it('corrupted managed_ignores target or users falls back to owned and preserves existing blocks', async () => {
+    const hs = accountDataHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    await setMatrixIgnore(ALICE, BOB, true, on);
+    const { matrixMxidFor, relayMxidFor } = await import('../src/backend/index.js');
+    const [b, br, c, cr] = await Promise.all([
+      matrixMxidFor(BOB, on),
+      relayMxidFor(BOB, on),
+      matrixMxidFor(CAROL, on),
+      relayMxidFor(CAROL, on),
+    ]);
+    hs.set(A, 'cm.linked.managed_ignores', { target: 'bad', users: [b, br], own: [] });
+    await setMatrixIgnore(ALICE, CAROL, true, on);
+    expect(Object.keys(hs.get(A, 'm.ignored_user_list')?.ignored_users ?? {}).sort()).toEqual([b, br, c, cr].sort());
+  });
+
+  it('ignored_users: null is refused as unparseable, and managedIgnoresAccountDataType cannot collide with m.ignored_user_list', async () => {
+    const hs = accountDataHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    hs.set(A, 'm.ignored_user_list', { ignored_users: null });
+    await expect(reconcileMatrixIgnores(ALICE, [], on)).rejects.toMatchObject({ kind: 'refused' });
+    await expect(
+      setMatrixIgnore(ALICE, BOB, true, { ...on, managedIgnoresAccountDataType: 'm.ignored_user_list' }),
+    ).rejects.toThrow(/m\.ignored_user_list/);
+  });
+
+  it('ensureMatrixSession times out hanging ignoredWebIdsFor and defaults cleanup DELETE timeout with relayIdentities', async () => {
+    const { ensureMatrixSession } = await import('../src/backend/index.js');
+    const hs = accountDataHomeserver([]);
+    let deleteHasSignal = false;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE' && url.includes('/devices/')) deleteHasSignal = Boolean(init.signal);
+      return hs.fetchMock(url, init);
+    });
+    await expect(
+      ensureMatrixSession(ALICE, {
+        ...on,
+        homeserverTimeoutMs: 40,
+        ignoredWebIdsFor: () => new Promise<string[]>(() => undefined),
+      }),
+    ).rejects.toThrow(/ignore list could not be applied/);
+    expect(deleteHasSignal).toBe(true);
+    // Queue must not stay deadlocked after ignoredWebIdsFor timed out.
+    expect((await setMatrixIgnore(ALICE, BOB, true, on)).status).toBe('updated');
+  });
 });

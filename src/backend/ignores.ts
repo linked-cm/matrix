@@ -4,18 +4,20 @@
  * the appservice, so the homeserver stops sending them those people's events.
  * Whose lists name whom is host policy.
  */
-import { canonicalWebId } from '../mxid.js';
+import { canonicalWebId, isRelayIdentityLocalpart, localpartOfMxid } from '../mxid.js';
 import {
   accountDataPath,
   bridgeTarget,
   DEFAULT_HOMESERVER_TIMEOUT_MS,
   homeserverCaller,
+  homeserverTimeout,
   type HsResult,
   isRecord,
   MatrixBridgeError,
   missingRelayRecorder,
   RELAY_RECORDER_REQUIRED,
-  serialized as inQueue,
+  serialized,
+  withTimeout,
 } from './bridge.js';
 import type { MatrixBridgeConfig } from './identity.js';
 import { matrixMxidFor, relayMxidFor } from './mxid.js';
@@ -103,7 +105,7 @@ async function writeAccountData(target: Target, type: string, content: Record<st
 
 async function readList(target: Target) {
   const content = await readAccountData(target, IGNORED_USER_LIST);
-  const ignored = content.ignored_users ?? {};
+  const ignored = content.ignored_users === undefined ? {} : content.ignored_users;
   if (!isRecord(ignored)) throw refused(`unparseable ${IGNORED_USER_LIST}`);
   return { content, ignored: { ...ignored } };
 }
@@ -169,22 +171,25 @@ const sameRecord = (a: RecordState, b: Partial<RecordState>) =>
  */
 async function applyChange(
   target: Target,
-  plan: (stored: ReadonlySet<string>) => ReadonlySet<string>,
+  plan: (stored: ReadonlySet<string>) => ReadonlySet<string> | Promise<ReadonlySet<string>>,
 ): Promise<MatrixIgnoreResult> {
   const before = await readList(target);
   const listed = (mxid: string) => Object.hasOwn(before.ignored, mxid);
   const record = await readRecord(target);
-  const wanted = new Set([...plan(record.target ?? new Set())].filter((mxid) => mxid !== target.mxid));
   const owned =
     record.users ??
     (record.own
       ? new Set(Object.keys(before.ignored).filter((mxid) => !record.own!.has(mxid)))
-      : new Set([...wanted].filter(listed)));
+      : undefined);
+  // If `target` is unparseable, fall back to `owned` so existing blocks are never wiped.
+  const stored = record.target ?? owned ?? new Set<string>();
+  const wanted = new Set([...(await plan(stored))].filter((mxid) => mxid !== target.mxid));
+  const effectiveOwned = owned ?? new Set([...wanted].filter(listed));
 
   // A claim neither listed nor wanted is a removal confirmed by observation.
   // New claims are wanted entries not in the list yet; one already there unclaimed is the person's.
   const claims = new Set([
-    ...[...owned].filter((mxid) => listed(mxid) || wanted.has(mxid)),
+    ...[...effectiveOwned].filter((mxid) => listed(mxid) || wanted.has(mxid)),
     ...[...wanted].filter((mxid) => !listed(mxid)),
   ]);
   const adds = [...claims].filter((mxid) => wanted.has(mxid));
@@ -241,7 +246,7 @@ async function applyChange(
 // calls from one process, or serialize them itself.
 const queues = new Map<string, Promise<unknown>>();
 
-const serialized = <T>(key: string, task: () => Promise<T>): Promise<T> => inQueue(queues, key, task);
+const serializedFor = <T>(key: string, task: () => Promise<T>): Promise<T> => serialized(queues, key, task);
 
 const queueKey = (canonical: string, config: MatrixBridgeConfig) =>
   `${config.serverName}\n${config.idDerivation ?? 'public'}\n${canonical}`;
@@ -268,11 +273,15 @@ function assertRelayRecording(config: MatrixBridgeConfig): void {
 }
 
 async function targetFor(webId: string, config: MatrixBridgeConfig): Promise<Target> {
+  const recordType = config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA;
+  if (recordType === IGNORED_USER_LIST) {
+    throw new TypeError(`managedIgnoresAccountDataType must not equal ${IGNORED_USER_LIST}`);
+  }
   const { asToken, mxid } = await bridgeTarget(webId, config, (message) => new MatrixIgnoreError('not-configured', message));
   return {
     asToken,
     mxid,
-    recordType: config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA,
+    recordType,
     // Opt-in: as before unless the host sets a timeout or turns relay identities on.
     timeoutMs: config.homeserverTimeoutMs ?? (config.relayIdentities === true ? DEFAULT_HOMESERVER_TIMEOUT_MS : undefined),
   };
@@ -295,7 +304,7 @@ export function setMatrixIgnore(
     const to = otherWebId(toWebId);
     if (from === to) throw new TypeError('setMatrixIgnore requires two different people');
     assertRelayRecording(config);
-    return serialized(queueKey(from, config), async () => {
+    return serializedFor(queueKey(from, config), async () => {
       const target = await targetFor(from, config);
       if (!(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
       const other = await matrixMxidFor(to, config);
@@ -340,20 +349,35 @@ function reconcile(
   try {
     const person = personWebId(webId, 'reconcileMatrixIgnores');
     assertRelayRecording(config);
-    return serialized(queueKey(person, config), async () => {
+    return serializedFor(queueKey(person, config), async () => {
       // A deferred source is read inside the queue, ordered with other changes.
-      const others = typeof source === 'function' ? webIdsOf(await source(), person) : source;
+      const timeoutMs = config.homeserverTimeoutMs ?? (config.relayIdentities === true ? DEFAULT_HOMESERVER_TIMEOUT_MS : undefined);
+      const readSource = async () => {
+        if (typeof source !== 'function') return source;
+        if (timeoutMs === undefined) return webIdsOf(await source(), person);
+        try {
+          return webIdsOf(await withTimeout(source(), homeserverTimeout(timeoutMs), 'ignoredWebIdsFor timed out'), person);
+        } catch (cause) {
+          if (cause instanceof MatrixIgnoreError) throw cause;
+          throw new MatrixIgnoreError('unreachable', 'Matrix ignore failed: ignoredWebIdsFor timed out', { cause });
+        }
+      };
+      const others = await readSource();
       const target = await targetFor(person, config);
       if (probeAccount && !(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
-      const ids = await Promise.all(
-        [...others].map(async (other) => ({ main: await matrixMxidFor(other, config), relay: await relayMxidFor(other, config) })),
-      );
+      const mainIds = await Promise.all([...others].map(async (other) => ({ other, main: await matrixMxidFor(other, config) })));
       // With the option off, a relay identity already named for someone still blocked stays named:
-      // turning the option off never brings back what a block hid.
-      return applyChange(target, (stored) => {
+      // turning the option off never brings back what a block hid. Only derive relay ids when the
+      // option is on or the stored target already holds a relay identity.
+      return applyChange(target, async (stored) => {
+        const checkRelays =
+          config.relayIdentities === true ||
+          [...stored].some((id) => isRelayIdentityLocalpart(localpartOfMxid(id)));
         const wanted = new Set<string>();
-        for (const { main, relay } of ids) {
+        for (const { other, main } of mainIds) {
           wanted.add(main);
+          if (!checkRelays) continue;
+          const relay = await relayMxidFor(other, config);
           if (config.relayIdentities === true || stored.has(relay)) wanted.add(relay);
         }
         return wanted;

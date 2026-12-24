@@ -149,6 +149,10 @@ export async function relayMxidFor(
   webId: string,
   config: MatrixIdDerivationConfig & { serverName: string },
 ): Promise<string> {
+  // eslint-disable-next-line no-control-regex
+  if (typeof config?.serverName !== 'string' || !config.serverName || /\s|[\u0000-\u001f\u007f]/.test(config.serverName)) {
+    throw new Error('serverName must be a non-empty Matrix server name');
+  }
   const mxid = `@${await relayLocalpartFor(webId, config)}:${config.serverName}`;
   if (!isRelayIdentityMxid(mxid, config.serverName)) {
     throw new Error('relay identity derivation produced an unexpected id');

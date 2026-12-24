@@ -417,6 +417,7 @@ describe('the key never reaches client-visible output', () => {
       ).toBe(false);
       expect(source).not.toContain('MATRIX_ID_KEY');
       expect(source).not.toContain('process.env');
+      expect(source).not.toMatch(/from\s+['"]node:/);
 
       const imports = /(?:\bfrom\s*|\bimport\s*)['"](\.[^'"]+)['"]/g;
       for (let match = imports.exec(source); match; match = imports.exec(source)) {
@@ -461,6 +462,11 @@ describe('the key never reaches client-visible output', () => {
       'assertMatrixIdDerivation',
       'MATRIX_ID_KEY_ENV',
       'keyedLocalpartForWebId',
+      'relayMxidFor',
+      'relayLocalpartFor',
+      'relayLocalpartForWebId',
+      'keyedRelayLocalpartForWebId',
+      'isRelayIdentityLocalpart',
     ]) {
       expect(exportName in root).toBe(false);
     }

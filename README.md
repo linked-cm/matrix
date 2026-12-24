@@ -342,7 +342,13 @@ Limits:
 
 ## Relay identities
 
-Opt-in: `sendAsRelayIdentity` (`/backend`) sends in relay-locked rooms as the author's server-only relay identity, so ignore lists hide those events on the homeserver. See [docs/relay-identities.md](docs/relay-identities.md).
+Opt-in server-only identities (`@p_r_<26 base32>:<server>`) let homeserver ignore lists hide relayed messages and unread counts in moderated rooms:
+
+- **Backend (`@linked.cm/matrix/backend`):** `sendAsRelayIdentity`, `removeRelayIdentityFromRoom`, `relayMxidFor`, `isRelayIdentityMxid`, `MatrixRelayIdentityError`, and `MatrixBridgeConfig` options `relayIdentities`, `recordRelayIdentity` (required whenever `relayIdentities` is enabled or calling `sendAsRelayIdentity`), and `homeserverTimeoutMs` (default 10 s for relay calls and ignores when `relayIdentities` is on, capped at `2,147,483,647` ms).
+- **Client / React / root:** `isRelayIdentityMxid` (root entry), `relayIdentityServer` on `createMatrixMessaging` (`@linked.cm/matrix/client`), `useMatrixTransport` (`@linked.cm/matrix/react`), and `matrixEventActorOf` (`/backend`).
+- **Moderated rooms:** `createModeratedRoomPowerLevels` rejects relay identities in `memberUserIds`, `relayUserId`, and `administratorUserIds`, and sets `notifications.room` to `relayLevel`.
+
+See [docs/relay-identities.md](docs/relay-identities.md) for retries, limits, and timeout behavior.
 
 ## Non-bypassable controls
 

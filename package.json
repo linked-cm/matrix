@@ -26,6 +26,7 @@
   "files": [
     "lib",
     "infra",
+    "docs/relay-identities.md",
     "README.md",
     "LICENSE"
   ],
