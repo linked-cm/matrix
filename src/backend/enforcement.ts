@@ -1,5 +1,5 @@
-import { isRelayIdentityLocalpart, isRelayIdentityMxid } from '../mxid.js';
-import { isRecord } from './record.js';
+import { localpartOfMxid, isRelayIdentityLocalpart } from '../mxid.js';
+import { actorStampOf, isRecord, isTrustedRelaySender } from '../enforcement.js';
 import type {
   MatrixSessionRequest,
   MatrixSessionResponse,
@@ -124,25 +124,50 @@ function hasIdentityKey(record: Record<string, unknown>): boolean {
   );
 }
 
-/** Whether `key` is an own property of any object nested in `value` (iterative: no stack depth limit). */
+/**
+ * Whether `key` is an own property of any object nested in `value` (iterative: no stack depth limit).
+ * @internal Not part of the package entry.
+ */
 export function hasKeyAtAnyDepth(value: unknown, key: string): boolean {
   const pending: unknown[] = [value];
   while (pending.length) {
     const next = pending.pop();
     if (Array.isArray(next)) {
-      pending.push(...next);
+      for (const item of next) pending.push(item);
     } else if (isRecord(next)) {
-      if (Object.prototype.hasOwnProperty.call(next, key)) return true;
-      pending.push(...Object.values(next));
+      if (Object.hasOwn(next, key)) return true;
+      for (const item of Object.values(next)) pending.push(item);
     }
   }
   return false;
 }
 
-/** The id of the relay's author stamp in `content`, if it has one. */
+/**
+ * The id of the relay's author stamp in `content`, if it has one.
+ * @internal Not part of the package entry.
+ */
 export function stampIdOf(content: unknown, field: string = DEFAULT_MATRIX_ACTOR_FIELD): string | undefined {
-  const stamp = isRecord(content) ? content[field] : undefined;
-  return isRecord(stamp) && typeof stamp.id === 'string' && stamp.id ? stamp.id : undefined;
+  return actorStampOf(content, field)?.id;
+}
+
+/** Reject `.`/`..` and control chars in values that `encodeURIComponent` already escapes (event/txn ids). */
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+const isSafePathValue = (value: string) =>
+  value !== '.' && value !== '..' && !CONTROL_CHARS.test(value);
+
+/** Reject `.`/`..`, separators, query/fragment delimiters, and control chars in room ids and event types. */
+const UNSAFE_SEGMENT = /[/?#\\\x00-\x1f\x7f]/;
+const isSafeSegment = (value: string) =>
+  isSafePathValue(value) && !UNSAFE_SEGMENT.test(value);
+
+/**
+ * What is wrong with a room id, or `undefined`.
+ * @internal Shared with the relay; not part of the package entry.
+ */
+export function roomIdProblem(roomId: unknown): string | undefined {
+  return typeof roomId === 'string' && roomId.startsWith('!') && roomId.length <= 512 && isSafeSegment(roomId)
+    ? undefined
+    : 'roomId is not a room id';
 }
 
 /**
@@ -155,10 +180,11 @@ export function eventShapeProblem(
   maxContentBytes: number
 ): string | undefined {
   const { roomId, eventType, content, transactionId } = event;
-  if (typeof roomId !== 'string' || !roomId.startsWith('!') || roomId.length > 512) return 'roomId is not a room id';
-  if (typeof eventType !== 'string' || !eventType.trim() || eventType.length > 255) return 'eventType is required';
+  const roomProblem = roomIdProblem(roomId);
+  if (roomProblem) return roomProblem;
+  if (typeof eventType !== 'string' || !eventType.trim() || eventType.length > 255 || !isSafeSegment(eventType)) return 'eventType is required';
   if (!isRecord(content)) return 'content must be an object';
-  if (transactionId !== undefined && (typeof transactionId !== 'string' || transactionId.length > 255)) {
+  if (transactionId !== undefined && (typeof transactionId !== 'string' || transactionId.length > 255 || !isSafePathValue(transactionId))) {
     return 'transactionId is not a transaction id';
   }
   try {
@@ -204,11 +230,11 @@ export function changedEventOf(
 ): string | null | undefined {
   if (event.eventType === 'm.room.redaction') {
     const redacts = event.content.redacts;
-    return typeof redacts === 'string' && redacts ? redacts : null;
+    return typeof redacts === 'string' && redacts && isSafePathValue(redacts) ? redacts : null;
   }
   const relation = event.content['m.relates_to'];
   if (isRecord(relation) && relation.rel_type === 'm.replace') {
-    return typeof relation.event_id === 'string' && relation.event_id
+    return typeof relation.event_id === 'string' && relation.event_id && isSafePathValue(relation.event_id)
       ? relation.event_id
       : null;
   }
@@ -232,12 +258,7 @@ export function matrixEventActorOf(
 ): string | undefined {
   const sender = typeof event?.sender === 'string' ? event.sender : undefined;
   if (!sender) return undefined;
-  const relays = new Set(options.relayUserIds);
-  const trusted =
-    relays.has(sender) ||
-    (typeof options.relayIdentityServer === 'string' &&
-      isRelayIdentityMxid(sender, options.relayIdentityServer));
-  if (!trusted) return sender;
+  if (!isTrustedRelaySender(sender, new Set(options.relayUserIds), options.relayIdentityServer)) return sender;
   return stampIdOf(event.content, options.actorContentField) ?? sender;
 }
 
@@ -415,7 +436,7 @@ export function createModeratedRoomPowerLevels(
   const users: Record<string, number> = { [options.relayUserId]: relayLevel };
   for (const id of options.memberUserIds ?? []) {
     // A relay identity at the member level would read as muted; it gets its level when it first posts.
-    if (isRelayIdentityLocalpart(id.slice(1).split(':')[0])) {
+    if (isRelayIdentityLocalpart(localpartOfMxid(id))) {
       throw new Error('createModeratedRoomPowerLevels: relay identities are not members; leave them out');
     }
     users[id] = memberLevel;

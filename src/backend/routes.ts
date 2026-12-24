@@ -13,7 +13,7 @@ import {
   type MatrixIdentity,
 } from './identity.js';
 import type { MatrixEnforcementSession } from '../enforcement.js';
-import { isRelayIdentityLocalpart } from '../mxid.js';
+import { isRelayIdentityLocalpart, localpartOfMxid } from '../mxid.js';
 import { homeserverTimeout, hs, missingRelayRecorder, RELAY_RECORDER_REQUIRED } from './bridge.js';
 import { assertMatrixIdDerivation } from './mxid.js';
 
@@ -277,12 +277,12 @@ export function createMatrixSessionHandler(
       // returns: end the login it minted before answering.
       if (
         typeof identity?.mxid === 'string' &&
-        isRelayIdentityLocalpart(identity.mxid.slice(1).split(':')[0])
+        isRelayIdentityLocalpart(localpartOfMxid(identity.mxid))
       ) {
         const ended =
           typeof identity.accessToken === 'string' &&
           (
-            await hs('/logout', {}, identity.accessToken, '', 'POST', homeserverTimeout(config?.homeserverTimeoutMs ?? options.homeserverTimeoutMs)).catch(() => ({
+            await hs('/logout', {}, identity.accessToken, '', 'POST', homeserverTimeout(config?.homeserverTimeoutMs ?? options.config?.homeserverTimeoutMs ?? options.homeserverTimeoutMs)).catch(() => ({
               ok: false,
             }))
           ).ok;

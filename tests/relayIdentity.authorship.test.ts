@@ -32,8 +32,9 @@ describe('backend matrixEventActorOf', () => {
   it('without relayIdentityServer a relay identity is its own author, as before', () => {
     expect(matrixEventActorOf({ sender: RA, content: stamped(ALICE) }, { relayUserIds: [BOT], actorContentField: FIELD })).toBe(RA);
   });
-  it('a relay identity event without a stamp is the relay identity', () => {
+  it('a relay identity event without a stamp or with an empty stamp id is the relay identity', () => {
     expect(matrixEventActorOf({ sender: RA, content: { body: 'x' } }, opts)).toBe(RA);
+    expect(matrixEventActorOf({ sender: RA, content: { body: 'x', [FIELD]: { id: '' } } }, opts)).toBe(RA);
   });
 });
 
@@ -121,6 +122,22 @@ describe('client with relayIdentityServer', () => {
     const events = [raw('$a', RA, stamped(ALICE, 'hello')), edit('$m', MALLORY, MALLORY, '$a', 'hijacked')];
     const { transport, view } = await open(ALICE, events, { relayIdentityServer: SERVER });
     expect(view()[0]).toMatchObject({ id: '$a', author: ALICE, text: 'hello' });
+    transport.stop();
+  });
+
+  it('an empty author stamp id falls back to the transport sender (control: valid stamp resolves)', async () => {
+    const { transport, view } = await open(
+      ALICE,
+      [
+        raw('$empty', RA, { msgtype: 'm.text', body: 'empty', [FIELD]: { id: '' } }),
+        raw('$ok', RA, stamped(ALICE, 'ok')),
+      ],
+      { relayIdentityServer: SERVER },
+    );
+    expect(view()).toEqual([
+      { id: '$empty', author: RA, text: 'empty', edited: undefined },
+      { id: '$ok', author: ALICE, text: 'ok', edited: undefined },
+    ]);
     transport.stop();
   });
 

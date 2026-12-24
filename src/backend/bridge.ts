@@ -5,12 +5,13 @@
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DEFAULT_MATRIX_NAMESPACE } from '../config.js';
 import { matrixLocalpartFor, type MatrixIdDerivationConfig } from './mxid.js';
 
 export { isRecord } from './record.js';
 
 /** Account-data type storing the subject's WebID on a Matrix account. */
-export const DEFAULT_WEBID_ACCOUNT_DATA = 'cm.linked.webid';
+export const DEFAULT_WEBID_ACCOUNT_DATA = DEFAULT_MATRIX_NAMESPACE.webIdAccountDataType;
 
 /**
  * Run `task` after every earlier task queued under `key` in `queues`, in call
@@ -96,9 +97,16 @@ export async function hs(
 
 /** The default for `MatrixBridgeConfig.homeserverTimeoutMs` where relay identities are used. */
 export const DEFAULT_HOMESERVER_TIMEOUT_MS = 10_000;
+/** Node timers overflow past signed 32-bit int and fire in ~1 ms. */
+const MAX_HOMESERVER_TIMEOUT_MS = 2_147_483_647;
 
 export const homeserverTimeout = (timeoutMs: unknown): number =>
-  typeof timeoutMs === 'number' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_HOMESERVER_TIMEOUT_MS;
+  typeof timeoutMs === 'number' &&
+  Number.isSafeInteger(timeoutMs) &&
+  timeoutMs > 0 &&
+  timeoutMs <= MAX_HOMESERVER_TIMEOUT_MS
+    ? timeoutMs
+    : DEFAULT_HOMESERVER_TIMEOUT_MS;
 
 export type HsResult = { ok: boolean; status: number; json: any };
 
@@ -114,11 +122,11 @@ type ErrorDetails<S extends string> = { status?: number; errcode?: string; cause
  * `call` and `refused` for one module, with its own typed error: a network
  * failure or timeout is `unreachable`, a homeserver error `refused`.
  */
-export function homeserverCaller<S extends string, E extends Error>(
+export function homeserverCaller<K extends string, S extends string, E extends Error>(
   prefix: string,
-  makeError: (kind: 'unreachable' | 'refused' | (string & {}), message: string, details: ErrorDetails<S>) => E,
+  makeError: (kind: 'unreachable' | 'refused' | K, message: string, details: ErrorDetails<S>) => E,
 ) {
-  const refused = (step: S, result?: Pick<HsResult, 'status' | 'json'>, kind: string = 'refused'): E => {
+  const refused = (step: S, result?: Pick<HsResult, 'status' | 'json'>, kind: 'refused' | K = 'refused'): E => {
     const errcode = typeof result?.json?.errcode === 'string' ? result.json.errcode : undefined;
     const detail = result ? `: ${errcode ?? result.status} ${typeof result.json?.error === 'string' ? result.json.error : ''}` : '';
     return makeError(kind, `${prefix} (${step})${detail}`.trim(), { status: result?.status, errcode, step });

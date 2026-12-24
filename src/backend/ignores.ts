@@ -60,16 +60,14 @@ interface Target {
   timeoutMs?: number;
 }
 
-const has = (list: Record<string, unknown>, mxid: string) =>
-  Object.prototype.hasOwnProperty.call(list, mxid);
 const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
   a.size === b.size && [...a].every((value) => b.has(value));
 const sameKeys = (a: Record<string, unknown>, b: Record<string, unknown>) =>
   sameSet(new Set(Object.keys(a)), new Set(Object.keys(b)));
 
-const homeserver = homeserverCaller(
+const homeserver = homeserverCaller<MatrixIgnoreErrorKind, string, MatrixIgnoreError>(
   'Matrix ignore failed',
-  (kind, message, details: { status?: number; errcode?: string; cause?: unknown; step: string }) => new MatrixIgnoreError(kind as MatrixIgnoreErrorKind, message, details),
+  (kind, message, details) => new MatrixIgnoreError(kind, message, details),
 );
 const refused = (what: string, result?: HsResult) => homeserver.refused(what, result);
 
@@ -174,7 +172,7 @@ async function applyChange(
   plan: (stored: ReadonlySet<string>) => ReadonlySet<string>,
 ): Promise<MatrixIgnoreResult> {
   const before = await readList(target);
-  const listed = (mxid: string) => has(before.ignored, mxid);
+  const listed = (mxid: string) => Object.hasOwn(before.ignored, mxid);
   const record = await readRecord(target);
   const wanted = new Set([...plan(record.target ?? new Set())].filter((mxid) => mxid !== target.mxid));
   const owned =
@@ -206,7 +204,7 @@ async function applyChange(
     let current = await readList(target);
     for (let attempt = 1; ; attempt++) {
       const next = { ...current.ignored };
-      for (const mxid of adds) if (!has(next, mxid)) next[mxid] = {};
+      for (const mxid of adds) if (!Object.hasOwn(next, mxid)) next[mxid] = {};
       for (const mxid of removes) delete next[mxid];
       if (sameKeys(next, current.ignored)) {
         final = current.ignored;
@@ -225,7 +223,7 @@ async function applyChange(
   }
 
   // A removal is confirmed now that the list was read back without it.
-  const users = new Set([...claims].filter((mxid) => wanted.has(mxid) || has(final, mxid)));
+  const users = new Set([...claims].filter((mxid) => wanted.has(mxid) || Object.hasOwn(final, mxid)));
   const settled: RecordState = {
     users,
     own: new Set(Object.keys(final).filter((mxid) => !users.has(mxid))),
@@ -303,15 +301,15 @@ export function setMatrixIgnore(
       const other = await matrixMxidFor(to, config);
       // A relay identity is named only with `relayIdentities`; an unblock
       // always lifts it, so turning the option off never strands one.
-      const relay = await relayMxidFor(to, config);
+      const relay = !on || config.relayIdentities === true ? await relayMxidFor(to, config) : undefined;
       return applyChange(target, (stored) => {
         const wanted = new Set(stored);
         if (on) {
           wanted.add(other);
-          if (config.relayIdentities === true) wanted.add(relay);
+          if (relay) wanted.add(relay);
         } else {
           wanted.delete(other);
-          wanted.delete(relay);
+          if (relay) wanted.delete(relay);
         }
         return wanted;
       });

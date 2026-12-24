@@ -136,6 +136,14 @@ describe('relayIdentities needs recordRelayIdentity', () => {
     expect((await setMatrixIgnore(ALICE, CAROL, true, base)).status).toBe('updated');
   });
 
+  it('ensureMatrixSession with relayIdentities and no recordRelayIdentity refuses before any call', async () => {
+    const { ensureMatrixSession } = await import('../src/backend/index.js');
+    const hs = accountDataHomeserver([]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+    await expect(ensureMatrixSession(ALICE, { ...base, relayIdentities: true })).rejects.toThrow(/recordRelayIdentity/);
+    expect(hs.fetchMock).not.toHaveBeenCalled();
+  });
+
   it('a hung request is unreachable after homeserverTimeoutMs, and the person’s queue moves on', async () => {
     const hs = accountDataHomeserver([A]);
     vi.stubGlobal('fetch', hs.fetchMock);

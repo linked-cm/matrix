@@ -120,4 +120,32 @@ describe('the session route ends a relay identity login an injected bridge minte
       createMatrixSessionHandler({ resolveWebId: () => webIds[0], serverName: SERVER, relayIdentities: true, recordRelayIdentity: async () => undefined }),
     ).not.toThrow();
   });
+
+  it('injected relay logout honors options.config.homeserverTimeoutMs and skips non-@ ids', async () => {
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')));
+    }));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const handler = createMatrixSessionHandler({
+      resolveWebId: () => webIds[0],
+      config: { serverName: SERVER, homeserverTimeoutMs: 25 },
+      ensureSession: async () => relayIdentity,
+    });
+    const res = response();
+    const start = Date.now();
+    await handler({ body: {} } as any, res);
+    expect(res.code).toBe(502);
+    expect(Date.now() - start).toBeLessThan(1000);
+    error.mockRestore();
+
+    fetchMock.mockClear();
+    const nonMxid = createMatrixSessionHandler({
+      resolveWebId: () => webIds[0],
+      ensureSession: async () => ({ ...relayIdentity, mxid: '!p_r_abcdefghijklmnopqrstuvwxyz:chat.example.org' }),
+    });
+    const res2 = response();
+    await nonMxid({ body: {} } as any, res2);
+    expect(res2.code).toBe(200);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

@@ -79,13 +79,16 @@ The author stamp must name the caller: their WebID or their main id.
 
 ## Retries
 
-A `txnId` is bound to its event: reusing it for another event is `invalid`. A
+A `txnId` is bound to its event (`eventType`, edit/redaction target, and
+canonicalized `content`): reusing it for another event is `invalid`. A
 retry keeps the sender chosen first, and the homeserver deduplicates
 masqueraded sends per sender, so it lands once. Redactions are not
 deduplicated, so a redaction first checks whether its target is already
-redacted. Relay-identity requests, the host's `mayJoin`, and ignore calls with
-`relayIdentities` on time out after `homeserverTimeoutMs` (default 10 s); other
-main-account calls time out only when it is set.
+redacted. Relay-identity requests, the host's `mayJoin` and `recordRelayIdentity`,
+the session route's logout of a refused relay identity, and ignore calls with
+`relayIdentities` on time out after `homeserverTimeoutMs` (default 10 s,
+capped at 2,147,483,647 ms); other main-account calls time out only when it
+is set.
 
 ## Leaving a room
 
@@ -99,10 +102,10 @@ for them, so a send in flight cannot re-join.
 ## Ignores and authorship
 
 With `relayIdentities: true` on the bridge config, `setMatrixIgnore`,
-`reconcileMatrixIgnores` and `ignoredWebIdsFor` name each counterpart's main id
-and relay identity, with every guarantee of the ignore paths. An unblock always
-lifts both. With the option off, a relay id already named for someone still
-blocked stays named.
+`reconcileMatrixIgnores`, and `ensureMatrixSession` (with `ignoredWebIdsFor`)
+name each counterpart's main id and relay identity, with every guarantee of the
+ignore paths. An unblock always lifts both. With the option off, a relay id
+already named for someone still blocked stays named.
 
 Clients and the backend trust the stamp on a relay identity's event only when
 given `relayIdentityServer` (`createMatrixMessaging`, `useMatrixTransport`,
@@ -112,7 +115,8 @@ given `relayIdentityServer` (`createMatrixMessaging`, `useMatrixTransport`,
 
 - Membership is state, which the homeserver does not filter. A person still
   holds the relay identity's join and display name in shared rooms.
-- About 600 posters per room. A power-levels event must stay under 65,535 bytes
+- About 550–600 posters per room (depends on `serverName` length; 555 on a
+  16-char domain). A power-levels event must stay under 65,535 bytes
   including the previous content. Past 30,000 bytes of `users`, or within 4 KB
   of the event limit, a new post goes from the bot, stamped (`bot-room-full`,
   with a warning), and is hidden on the client only (`hideIgnoredActors`).
@@ -125,8 +129,9 @@ given `relayIdentityServer` (`createMatrixMessaging`, `useMatrixTransport`,
   answer was lost may go by the other sender and land twice, and a retried
   redaction of an older bot-sent post that already landed is `not-own-event`
   (the redacted content no longer shows its author).
-- After three writes that each replaced another, the call fails `refused`;
-  levels lost in a colliding write-back are logged.
+- After three colliding writes, a fourth write restores the last replaced
+  levels without this change and the call fails `refused`; if that restore
+  also collides, the levels that could not be written back are logged.
 - In `keyed` mode only the server knows relay identities, so a person's own
   client-side `ignoreAuthor` names the main id only.
 - `relayIdentityServer` is safe only while the appservice namespace `@p_.*` is

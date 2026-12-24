@@ -702,7 +702,13 @@ describe('concurrent writers, retries, stamps and logins', () => {
   it('a redaction never sent is sent on the retry', async () => {
     const { hs, room } = setup();
     const original = await sendAsRelayIdentity(post(ALICE, A, 'old', 't1'), config, allow);
-    hs.fault(2, '500');
+    let failOnce = true;
+    hs.intercept(({ method, path }) => {
+      if (failOnce && method === 'PUT' && path.includes('/redact/')) {
+        failOnce = false;
+        return hs.json(500, {});
+      }
+    });
     const redaction = { ...post(ALICE, '', '', 't2'), eventType: 'm.room.redaction', content: { redacts: original.eventId } };
     await expect(sendAsRelayIdentity(redaction, config, allow)).rejects.toMatchObject({ step: 'send' });
     await sendAsRelayIdentity(redaction, config, allow);
@@ -1109,33 +1115,133 @@ describe('shared redaction attempts, host check timeout, recorder cache', () => 
 });
 
 describe('final review items', () => {
-  it('a homeserverTimeoutMs of 0, negative or NaN falls back to the default (control: a slow but answering mayJoin is allowed)', async () => {
-    for (const homeserverTimeoutMs of [0, -5, Number.NaN]) {
+  it('a homeserverTimeoutMs of 0, negative, NaN, or above 2^31-1 falls back to the default (control: a slow but answering mayJoin is allowed)', async () => {
+    for (const homeserverTimeoutMs of [0, -5, Number.NaN, 2_147_483_648, Number.MAX_SAFE_INTEGER]) {
       resetRelayIdentityCachesForTests();
       const { room } = setup();
-      const slow = { mayJoin: () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 5)) };
+      const slow = { mayJoin: () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 15)) };
       expect((await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), { ...config, homeserverTimeoutMs }, slow)).sender).toBe(RA);
       expect(room.events).toHaveLength(1);
     }
   });
 
-  it('a nested author stamp (inside m.new_content) is invalid before any call (control: top-level only)', async () => {
+  it('a nested author stamp (inside m.new_content or the stamp itself) is invalid before any call (control: top-level only)', async () => {
     const { hs, room } = setup();
     const original = await sendAsRelayIdentity(post(ALICE, A, 'x', 't1'), config, allow);
-    const edit = (nested: Record<string, unknown>) => ({
+    const edit = (nested: Record<string, unknown>, extraStamp: Record<string, unknown> = {}) => ({
       ...post(ALICE, A, '* y', 't2'),
       content: {
         body: '* y',
         'm.new_content': { body: 'y', ...nested },
         'm.relates_to': { rel_type: 'm.replace', event_id: original.eventId },
-        [ACTOR]: { id: A },
+        [ACTOR]: { id: A, ...extraStamp },
       },
     });
     const before = hs.requests.length;
     await expect(sendAsRelayIdentity(edit({ [ACTOR]: { id: B } }), config, allow)).rejects.toMatchObject({ kind: 'invalid' });
+    await expect(sendAsRelayIdentity(edit({}, { [ACTOR]: { id: B } }), config, allow)).rejects.toMatchObject({ kind: 'invalid' });
     expect(hs.requests.length).toBe(before);
     expect((await sendAsRelayIdentity(edit({}), config, allow)).sender).toBe(RA);
     expect(room.events).toHaveLength(2);
+  });
+
+  it('a txnId is bound to event content too (control: reordered keys retry cleanly)', async () => {
+    const { room } = setup();
+    const first = await sendAsRelayIdentity(
+      { ...post(ALICE, A, 'hello', 'bind-body'), content: { msgtype: 'm.text', body: 'hello', [ACTOR]: { id: A, name: 'Alice' } } },
+      config,
+      allow,
+    );
+    await expect(
+      sendAsRelayIdentity(
+        { ...post(ALICE, A, 'different', 'bind-body'), content: { msgtype: 'm.text', body: 'different', [ACTOR]: { id: A, name: 'Alice' } } },
+        config,
+        allow,
+      ),
+    ).rejects.toMatchObject({ kind: 'invalid' });
+    const retry = await sendAsRelayIdentity(
+      { ...post(ALICE, A, 'hello', 'bind-body'), content: { [ACTOR]: { name: 'Alice', id: A }, body: 'hello', msgtype: 'm.text' } },
+      config,
+      allow,
+    );
+    expect(retry).toEqual(first);
+    expect(room.events).toHaveLength(1);
+  });
+
+  it('dot segments and whitespace txnId are rejected before any request (control: normal and v3 slash ids pass)', async () => {
+    const { hs, room } = setup();
+    const bad: MatrixRelayIdentitySend[] = [
+      { ...post(ALICE, A, 'x', 's1'), eventType: '..' },
+      { ...post(ALICE, A, 'x', 's2'), eventType: '.' },
+      post(ALICE, A, 'x', '..'),
+      post(ALICE, A, 'x', '   '),
+      { ...post(ALICE, A, '', 's3'), eventType: 'm.room.redaction', content: { redacts: '..' } },
+      { ...post(ALICE, A, 'x', 's4'), content: { body: 'x', 'm.relates_to': { rel_type: 'm.replace', event_id: '..' }, [ACTOR]: { id: A } } },
+    ];
+    for (const item of bad) {
+      await expect(sendAsRelayIdentity(item, config, allow)).rejects.toMatchObject({ kind: 'invalid' });
+    }
+    expect(hs.requests).toHaveLength(0);
+    const v3Id = '$v3/ev+id';
+    hs.intercept(({ method, path }) => {
+      // fakeHomeserver decodes the full pathname before regex routing, so match decoded slash paths here.
+      if (method === 'PUT' && path === `/rooms/${ROOM}/send/m.room.message/s-ok/1+2=`) {
+        return hs.json(200, { event_id: '$e-slash' });
+      }
+      if (method === 'PUT' && path === `/rooms/${ROOM}/redact/${v3Id}/s-red/1`) {
+        return hs.json(200, { event_id: '$red-v3' });
+      }
+    });
+    const rawUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      rawUrls.push(String(input));
+      return origFetch(input, init);
+    });
+    const sent = await sendAsRelayIdentity(post(ALICE, A, 'ok', 's-ok/1+2='), config, allow);
+    room.events.push({ event_id: v3Id, type: 'm.room.message', sender: RA, content: { body: 'v3', [ACTOR]: { id: A } } });
+    const red = await sendAsRelayIdentity(
+      { ...post(ALICE, '', '', 's-red/1'), eventType: 'm.room.redaction', content: { redacts: v3Id } },
+      config,
+      allow,
+    );
+    spy.mockRestore();
+    expect(sent).toEqual({ eventId: '$e-slash', sender: RA, via: 'relay-identity' });
+    expect(red).toEqual({ eventId: '$red-v3', sender: RA, via: 'relay-identity' });
+    expect(rawUrls.some((u) => u.includes('s-ok%2F1%2B2%3D'))).toBe(true);
+    expect(rawUrls.some((u) => u.includes('/redact/%24v3%2Fev%2Bid/s-red%2F1'))).toBe(true);
+  });
+
+  it('logs out unconditionally when /register returns an access_token even if /devices is empty', async () => {
+    const { hs } = setup();
+    hs.intercept(({ method, path }) => {
+      if (method === 'POST' && path === '/register') return hs.json(200, { user_id: RA, access_token: 'stray' });
+      if (method === 'GET' && path === '/devices') return hs.json(200, { devices: [] });
+    });
+    await sendAsRelayIdentity(post(ALICE, A, 'x', 'stray-tok'), config, allow);
+    expect(hs.requests.some((r) => r.method === 'POST' && r.path === '/logout/all')).toBe(true);
+  });
+
+  it('recordRelayIdentity times out at homeserverTimeoutMs (control: prompt recorder succeeds)', async () => {
+    setup();
+    const hanging = { ...config, homeserverTimeoutMs: 25, recordRelayIdentity: () => new Promise<void>(() => undefined) };
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'x', 'rec-to'), hanging, allow)).rejects.toMatchObject({
+      kind: 'refused',
+      step: 'register',
+    });
+    expect((await sendAsRelayIdentity(post(ALICE, A, 'x', 'rec-ok'), config, allow)).sender).toBe(RA);
+  });
+
+  it('ready cache is scoped by eventType and sendLevel (avoids spurious 403 on higher-level event)', async () => {
+    const { hs } = setup({ events: { 'm.special.high': 60 } });
+    await sendAsRelayIdentity(post(ALICE, A, 'x', 'lvl-1'), { ...config }, { ...allow, sendLevel: 50 });
+    const reqsBefore = hs.requests.length;
+    await expect(
+      sendAsRelayIdentity({ ...post(ALICE, A, 'y', 'lvl-2'), eventType: 'm.special.high' }, config, { ...allow, sendLevel: 50 }),
+    ).rejects.toMatchObject({ kind: 'forbidden', step: 'levels-read' });
+    // Denied at levels-read without attempting a 403 send as RA.
+    expect(hs.requests.slice(reqsBefore).some((r) => r.method === 'PUT' && r.path.includes('/send/'))).toBe(false);
+    await sendAsRelayIdentity({ ...post(ALICE, A, 'y', 'lvl-3'), eventType: 'm.special.high' }, config, { ...allow, sendLevel: 60 });
   });
 
   it('two calls at once with one txnId share one attempt (control: another event under that txnId is invalid)', async () => {

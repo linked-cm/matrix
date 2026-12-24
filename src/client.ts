@@ -33,9 +33,10 @@ import {
   type MatrixNamespaceConfig,
   resolveMatrixNamespace,
 } from './config.js';
-import { isRelayIdentityMxid } from './mxid.js';
 import {
+  actorStampOf,
   assertMatrixEnforcement,
+  isTrustedRelaySender,
   type MatrixEnforcementRequirement,
   type MatrixEnforcementSession,
 } from './enforcement.js';
@@ -145,20 +146,9 @@ function resolveActorFromContent(
   config: Pick<MatrixNamespaceConfig, 'actorContentField'>,
   trusted: TrustedRelays
 ): { sender: string; actor?: { id: string; name?: unknown } } {
-  const isTrusted =
-    trusted.bots.has(transportSender) ||
-    (typeof trusted.relayIdentityServer === 'string' &&
-      isRelayIdentityMxid(transportSender, trusted.relayIdentityServer));
-  const stampedActor = isTrusted
-    ? (content[config.actorContentField] as unknown)
+  const actor = isTrustedRelaySender(transportSender, trusted.bots, trusted.relayIdentityServer)
+    ? actorStampOf(content, config.actorContentField)
     : undefined;
-  const actor =
-    stampedActor &&
-    typeof stampedActor === 'object' &&
-    !Array.isArray(stampedActor) &&
-    typeof (stampedActor as { id?: unknown }).id === 'string'
-      ? (stampedActor as { id: string; name?: unknown })
-      : undefined;
   return { sender: actor?.id ?? transportSender, actor };
 }
 

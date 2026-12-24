@@ -17,8 +17,9 @@ import { resetRelayIdentityCachesForTests } from '../src/backend/relay.js';
  *
  * The appservice token is read here from the registration file and never
  * printed. Test accounts use the `p_zz_` prefix (the poster's relay identity is
- * derived, `p_r_…`); they are registered without a login, act by masquerade
- * only, and leave the room at the end, so none holds a device.
+ * derived, `p_r_…`); the poster's relay identity acts by masquerade only and
+ * never holds a device, while the two viewers sign in for `/sync` and sign out
+ * in `afterAll`.
  */
 const LIVE = process.env.MATRIX_LIVE_RELAY === '1';
 const HS = process.env.MATRIX_LIVE_HS_URL ?? 'http://127.0.0.1:4148';
@@ -79,11 +80,15 @@ async function messages(user: string) {
   return res.json.chunk as { event_id: string; sender: string; type: string }[];
 }
 
+let prevAsToken: string | undefined;
+let prevHsUrl: string | undefined;
 describe.skipIf(SKIP_REASON !== '')(`relay identities on the local homeserver${SKIP_REASON}`, () => {
   beforeAll(async () => {
     const yaml = readFileSync(REGISTRATION!, 'utf8');
     token = yaml.match(/^as_token:\s*"([^"]+)"/m)?.[1] ?? '';
     expect(token).not.toBe('');
+    prevAsToken = process.env.MATRIX_AS_TOKEN;
+    prevHsUrl = process.env.MATRIX_HS_URL;
     process.env.MATRIX_AS_TOKEN = token;
     process.env.MATRIX_HS_URL = HS;
     resetRelayIdentityCachesForTests();
@@ -138,6 +143,10 @@ describe.skipIf(SKIP_REASON !== '')(`relay identities on the local homeserver${S
       viewerTokens.delete(user);
       expect((await call('GET', '/devices', undefined, user)).json?.devices ?? []).toEqual([]);
     }
+    if (prevAsToken === undefined) delete process.env.MATRIX_AS_TOKEN;
+    else process.env.MATRIX_AS_TOKEN = prevAsToken;
+    if (prevHsUrl === undefined) delete process.env.MATRIX_HS_URL;
+    else process.env.MATRIX_HS_URL = prevHsUrl;
   });
 
   it('first post goes as the relay identity; the ignorer receives nothing and their count stays; the control person sees it', async () => {

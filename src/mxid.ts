@@ -63,8 +63,8 @@ export function canonicalWebId(webId: string): string {
   return trimmed.replace(/\/+$/, '');
 }
 
-function localpartOf(digest: ArrayBuffer): string {
-  return `${LOCALPART_PREFIX}${base32(new Uint8Array(digest), LOCALPART_HASH_CHARS)}`;
+function prefixedLocalpart(prefix: string, digest: ArrayBuffer): string {
+  return `${prefix}${base32(new Uint8Array(digest), LOCALPART_HASH_CHARS)}`;
 }
 
 /**
@@ -74,10 +74,6 @@ function localpartOf(digest: ArrayBuffer): string {
  */
 const RELAY_LOCALPART_PREFIX = 'p_r_';
 const RELAY_DOMAIN = 'relay:';
-
-function relayLocalpartOf(digest: ArrayBuffer): string {
-  return `${RELAY_LOCALPART_PREFIX}${base32(new Uint8Array(digest), LOCALPART_HASH_CHARS)}`;
-}
 
 const relayInput = (webId: string) => new TextEncoder().encode(`${RELAY_DOMAIN}${canonicalWebId(webId)}`);
 
@@ -90,7 +86,7 @@ const relayInput = (webId: string) => new TextEncoder().encode(`${RELAY_DOMAIN}$
  */
 export async function localpartForWebId(webId: string): Promise<string> {
   const data = new TextEncoder().encode(canonicalWebId(webId));
-  return localpartOf(await globalThis.crypto.subtle.digest('SHA-256', data));
+  return prefixedLocalpart(LOCALPART_PREFIX, await globalThis.crypto.subtle.digest('SHA-256', data));
 }
 
 /**
@@ -115,7 +111,7 @@ export async function keyedLocalpartForWebId(
   webId: string,
   key: Uint8Array,
 ): Promise<string> {
-  return localpartOf(await hmac(key, new TextEncoder().encode(canonicalWebId(webId))));
+  return prefixedLocalpart(LOCALPART_PREFIX, await hmac(key, new TextEncoder().encode(canonicalWebId(webId))));
 }
 
 /**
@@ -124,7 +120,7 @@ export async function keyedLocalpartForWebId(
  * @internal Not part of the package entry.
  */
 export async function relayLocalpartForWebId(webId: string): Promise<string> {
-  return relayLocalpartOf(await globalThis.crypto.subtle.digest('SHA-256', relayInput(webId)));
+  return prefixedLocalpart(RELAY_LOCALPART_PREFIX, await globalThis.crypto.subtle.digest('SHA-256', relayInput(webId)));
 }
 
 async function hmac(key: Uint8Array, data: Uint8Array): Promise<ArrayBuffer> {
@@ -152,7 +148,14 @@ export async function keyedRelayLocalpartForWebId(
   webId: string,
   key: Uint8Array,
 ): Promise<string> {
-  return relayLocalpartOf(await hmac(key, relayInput(webId)));
+  return prefixedLocalpart(RELAY_LOCALPART_PREFIX, await hmac(key, relayInput(webId)));
+}
+
+/** Localpart of `@localpart:server`, or `undefined` if `mxid` lacks `@` or `:`. @internal */
+export function localpartOfMxid(mxid: unknown): string | undefined {
+  if (typeof mxid !== 'string' || !mxid.startsWith('@')) return undefined;
+  const colon = mxid.indexOf(':');
+  return colon > 1 ? mxid.slice(1, colon) : undefined;
 }
 
 const RELAY_LOCALPART = new RegExp(`^${RELAY_LOCALPART_PREFIX}[a-z2-7]{${LOCALPART_HASH_CHARS}}$`);

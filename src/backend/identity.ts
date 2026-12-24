@@ -18,6 +18,8 @@ import {
   MatrixBridgeError,
   matrixAsToken,
   matrixHsToken,
+  missingRelayRecorder,
+  RELAY_RECORDER_REQUIRED,
   requireAsToken,
 } from './bridge.js';
 import { reconcileMatrixIgnoresForMint } from './ignores.js';
@@ -118,6 +120,9 @@ export async function ensureMatrixSession(
   displayName?: string,
 ): Promise<MatrixIdentity> {
   const asToken = requireAsToken(config, (message) => new Error(message));
+  if (missingRelayRecorder(config)) {
+    throw new Error(`ensureMatrixSession: ${RELAY_RECORDER_REQUIRED}.`);
+  }
   // Configured derivation: `keyed` mode throws here, before any homeserver
   // call, when the key is missing or short.
   const localpart = await matrixLocalpartFor(webId, config);
@@ -267,9 +272,9 @@ export class MatrixRevocationError extends MatrixBridgeError<MatrixRevocationErr
 const revocationTarget = (webId: string, config: MatrixBridgeConfig) =>
   bridgeTarget(webId, config, (message) => new MatrixRevocationError('not-configured', message));
 
-const revocation = homeserverCaller(
+const revocation = homeserverCaller<MatrixRevocationErrorKind, string, MatrixRevocationError>(
   'Matrix revocation failed',
-  (kind, message, details: { status?: number; errcode?: string; cause?: unknown; step: string }) => new MatrixRevocationError(kind as MatrixRevocationErrorKind, message, details),
+  (kind, message, details) => new MatrixRevocationError(kind, message, details),
 );
 
 /** One appservice call asserted as `mxid`; any failure becomes a typed error. */
