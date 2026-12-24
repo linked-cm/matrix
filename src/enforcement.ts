@@ -1,3 +1,32 @@
+import { isRelayIdentityMxid } from './mxid.js';
+
+/** @internal Shared with client and backend enforcement; not part of the package entry. */
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+/** @internal Shared with client and backend enforcement; not part of the package entry. */
+export function isTrustedRelaySender(
+  sender: string,
+  relays: ReadonlySet<string>,
+  relayIdentityServer?: string,
+): boolean {
+  return (
+    relays.has(sender) ||
+    (typeof relayIdentityServer === 'string' && isRelayIdentityMxid(sender, relayIdentityServer))
+  );
+}
+
+/** @internal Shared with client and backend enforcement; not part of the package entry. */
+export function actorStampOf(
+  content: unknown,
+  field = 'cm.linked.actor',
+): { id: string; name?: unknown } | undefined {
+  const stamp = isRecord(content) ? content[field] : undefined;
+  return isRecord(stamp) && typeof stamp.id === 'string' && stamp.id
+    ? (stamp as { id: string; name?: unknown })
+    : undefined;
+}
+
 /** Server-issued proof that visible events must use a mandatory relay route. */
 export interface MatrixEnforcementSession {
   mode: 'relay';

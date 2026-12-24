@@ -5,9 +5,20 @@
  * Whose lists name whom is host policy.
  */
 import { canonicalWebId } from '../mxid.js';
-import { bridgeTarget, hs, MatrixBridgeError } from './bridge.js';
+import {
+  accountDataPath,
+  bridgeTarget,
+  DEFAULT_HOMESERVER_TIMEOUT_MS,
+  homeserverCaller,
+  type HsResult,
+  isRecord,
+  MatrixBridgeError,
+  missingRelayRecorder,
+  RELAY_RECORDER_REQUIRED,
+  serialized as inQueue,
+} from './bridge.js';
 import type { MatrixBridgeConfig } from './identity.js';
-import { matrixMxidFor } from './mxid.js';
+import { matrixMxidFor, relayMxidFor } from './mxid.js';
 
 const IGNORED_USER_LIST = 'm.ignored_user_list';
 export const DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA = 'cm.linked.managed_ignores';
@@ -46,49 +57,37 @@ interface Target {
   asToken: string;
   mxid: string;
   recordType: string;
+  timeoutMs?: number;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-const has = (list: Record<string, unknown>, mxid: string) =>
-  Object.prototype.hasOwnProperty.call(list, mxid);
 const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
   a.size === b.size && [...a].every((value) => b.has(value));
 const sameKeys = (a: Record<string, unknown>, b: Record<string, unknown>) =>
   sameSet(new Set(Object.keys(a)), new Set(Object.keys(b)));
 
-function refused(what: string, result?: { status: number; json: any }): MatrixIgnoreError {
-  const errcode = typeof result?.json?.errcode === 'string' ? result.json.errcode : undefined;
-  return new MatrixIgnoreError(
-    'refused',
-    `Matrix ignore failed (${what})${result ? `: ${errcode ?? result.status} ${result.json?.error ?? ''}` : ''}`.trim(),
-    { status: result?.status, errcode },
-  );
-}
+const homeserver = homeserverCaller<MatrixIgnoreErrorKind, string, MatrixIgnoreError>(
+  'Matrix ignore failed',
+  (kind, message, details) => new MatrixIgnoreError(kind, message, details),
+);
+const refused = (what: string, result?: HsResult) => homeserver.refused(what, result);
 
-async function call(method: 'GET' | 'PUT', path: string, target: Target, asUser = true, body?: unknown) {
-  try {
-    const query = asUser ? `?user_id=${encodeURIComponent(target.mxid)}` : '';
-    return await hs(path, body, target.asToken, query, method);
-  } catch (cause) {
-    throw new MatrixIgnoreError('unreachable', 'Matrix ignore failed: homeserver unreachable', { cause });
-  }
-}
+/** One call as the person (or as the appservice when `asUser` is false). */
+const call = (what: string, method: 'GET' | 'PUT', path: string, target: Target, asUser = true, body?: unknown) =>
+  homeserver.call(what, method, path, { token: target.asToken, timeoutMs: target.timeoutMs }, asUser ? target.mxid : undefined, body);
 
 /** Only `404 M_NOT_FOUND` from the profile endpoint means "no account yet"; any other failure is an error. */
 async function accountExists(target: Target): Promise<boolean> {
-  const result = await call('GET', `/profile/${encodeURIComponent(target.mxid)}`, target, false);
+  const result = await call('account lookup', 'GET', `/profile/${encodeURIComponent(target.mxid)}`, target, false);
   if (result.ok) return true;
   if (result.status === 404 && result.json?.errcode === 'M_NOT_FOUND') return false;
   throw refused('account lookup', result);
 }
 
-const accountDataPath = (target: Target, type: string) =>
-  `/user/${encodeURIComponent(target.mxid)}/account_data/${encodeURIComponent(type)}`;
+const dataPath = (target: Target, type: string) => accountDataPath(target.mxid, type);
 
 /** One account-data event, read as the person: absent is `{}`; anything unparseable refuses. */
 async function readAccountData(target: Target, type: string): Promise<Record<string, unknown>> {
-  const result = await call('GET', accountDataPath(target, type), target);
+  const result = await call(`read ${type}`, 'GET', dataPath(target, type), target);
   if (result.ok) {
     if (!isRecord(result.json)) throw refused(`unparseable ${type}`, result);
     return result.json;
@@ -98,7 +97,7 @@ async function readAccountData(target: Target, type: string): Promise<Record<str
 }
 
 async function writeAccountData(target: Target, type: string, content: Record<string, unknown>): Promise<void> {
-  const result = await call('PUT', accountDataPath(target, type), target, true, content);
+  const result = await call(`write ${type}`, 'PUT', dataPath(target, type), target, true, content);
   if (!result.ok) throw refused(`write ${type}`, result);
 }
 
@@ -173,7 +172,7 @@ async function applyChange(
   plan: (stored: ReadonlySet<string>) => ReadonlySet<string>,
 ): Promise<MatrixIgnoreResult> {
   const before = await readList(target);
-  const listed = (mxid: string) => has(before.ignored, mxid);
+  const listed = (mxid: string) => Object.hasOwn(before.ignored, mxid);
   const record = await readRecord(target);
   const wanted = new Set([...plan(record.target ?? new Set())].filter((mxid) => mxid !== target.mxid));
   const owned =
@@ -205,7 +204,7 @@ async function applyChange(
     let current = await readList(target);
     for (let attempt = 1; ; attempt++) {
       const next = { ...current.ignored };
-      for (const mxid of adds) if (!has(next, mxid)) next[mxid] = {};
+      for (const mxid of adds) if (!Object.hasOwn(next, mxid)) next[mxid] = {};
       for (const mxid of removes) delete next[mxid];
       if (sameKeys(next, current.ignored)) {
         final = current.ignored;
@@ -224,7 +223,7 @@ async function applyChange(
   }
 
   // A removal is confirmed now that the list was read back without it.
-  const users = new Set([...claims].filter((mxid) => wanted.has(mxid) || has(final, mxid)));
+  const users = new Set([...claims].filter((mxid) => wanted.has(mxid) || Object.hasOwn(final, mxid)));
   const settled: RecordState = {
     users,
     own: new Set(Object.keys(final).filter((mxid) => !users.has(mxid))),
@@ -242,19 +241,7 @@ async function applyChange(
 // calls from one process, or serialize them itself.
 const queues = new Map<string, Promise<unknown>>();
 
-function serialized<T>(key: string, task: () => Promise<T>): Promise<T> {
-  const previous = queues.get(key) ?? Promise.resolve();
-  const run = previous.then(task, task);
-  const tail = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  queues.set(key, tail);
-  void tail.then(() => {
-    if (queues.get(key) === tail) queues.delete(key);
-  });
-  return run;
-}
+const serialized = <T>(key: string, task: () => Promise<T>): Promise<T> => inQueue(queues, key, task);
 
 const queueKey = (canonical: string, config: MatrixBridgeConfig) =>
   `${config.serverName}\n${config.idDerivation ?? 'public'}\n${canonical}`;
@@ -275,9 +262,20 @@ function otherWebId(webId: unknown): string {
   }
 }
 
+/** With `relayIdentities`, the host must be able to resolve relay identities back to people. */
+function assertRelayRecording(config: MatrixBridgeConfig): void {
+  if (missingRelayRecorder(config)) throw new MatrixIgnoreError('not-configured', `Matrix ignore failed: ${RELAY_RECORDER_REQUIRED}`);
+}
+
 async function targetFor(webId: string, config: MatrixBridgeConfig): Promise<Target> {
   const { asToken, mxid } = await bridgeTarget(webId, config, (message) => new MatrixIgnoreError('not-configured', message));
-  return { asToken, mxid, recordType: config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA };
+  return {
+    asToken,
+    mxid,
+    recordType: config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA,
+    // Opt-in: as before unless the host sets a timeout or turns relay identities on.
+    timeoutMs: config.homeserverTimeoutMs ?? (config.relayIdentities === true ? DEFAULT_HOMESERVER_TIMEOUT_MS : undefined),
+  };
 }
 
 /**
@@ -296,14 +294,23 @@ export function setMatrixIgnore(
     const from = personWebId(fromWebId, 'setMatrixIgnore');
     const to = otherWebId(toWebId);
     if (from === to) throw new TypeError('setMatrixIgnore requires two different people');
+    assertRelayRecording(config);
     return serialized(queueKey(from, config), async () => {
       const target = await targetFor(from, config);
       if (!(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
       const other = await matrixMxidFor(to, config);
+      // A relay identity is named only with `relayIdentities`; an unblock
+      // always lifts it, so turning the option off never strands one.
+      const relay = !on || config.relayIdentities === true ? await relayMxidFor(to, config) : undefined;
       return applyChange(target, (stored) => {
         const wanted = new Set(stored);
-        if (on) wanted.add(other);
-        else wanted.delete(other);
+        if (on) {
+          wanted.add(other);
+          if (relay) wanted.add(relay);
+        } else {
+          wanted.delete(other);
+          if (relay) wanted.delete(relay);
+        }
         return wanted;
       });
     });
@@ -332,13 +339,25 @@ function reconcile(
 ): Promise<MatrixIgnoreResult> {
   try {
     const person = personWebId(webId, 'reconcileMatrixIgnores');
+    assertRelayRecording(config);
     return serialized(queueKey(person, config), async () => {
       // A deferred source is read inside the queue, ordered with other changes.
       const others = typeof source === 'function' ? webIdsOf(await source(), person) : source;
       const target = await targetFor(person, config);
       if (probeAccount && !(await accountExists(target))) return { mxid: target.mxid, status: 'no-account' };
-      const wanted = new Set(await Promise.all([...others].map((other) => matrixMxidFor(other, config))));
-      return applyChange(target, () => wanted);
+      const ids = await Promise.all(
+        [...others].map(async (other) => ({ main: await matrixMxidFor(other, config), relay: await relayMxidFor(other, config) })),
+      );
+      // With the option off, a relay identity already named for someone still blocked stays named:
+      // turning the option off never brings back what a block hid.
+      return applyChange(target, (stored) => {
+        const wanted = new Set<string>();
+        for (const { main, relay } of ids) {
+          wanted.add(main);
+          if (config.relayIdentities === true || stored.has(relay)) wanted.add(relay);
+        }
+        return wanted;
+      });
     });
   } catch (error) {
     return Promise.reject(error);

@@ -335,10 +335,14 @@ The homeserver (Continuwuity 26.7.1) then leaves the ignored person's events out
 Limits:
 
 - Not a secrecy control: the list and the package's record are the person's own account data, which their client can read and edit (at worst they lose their own ignores, never someone else's).
-- Server-computed unread counts still include relayed events from an ignored person.
+- Server-computed unread counts still include relayed events from an ignored person, unless they were sent as relay identities ([Relay identities](#relay-identities)).
 - An ignore the person sets of a counterpart while a package change for that counterpart is unconfirmed may be removed when the block lifts.
 - Run these calls from one process, or serialize them per person yourself: the package serializes within a process only. A client write landing in the one round trip between the package's last read and its write can still be lost.
 - The record is the person's own account data. Editing it can leave the package unable to lift an entry, in that person's own list only (they can remove it themselves); an unreadable record is rebuilt with a warning.
+
+## Relay identities
+
+Opt-in: `sendAsRelayIdentity` (`/backend`) sends in relay-locked rooms as the author's server-only relay identity, so ignore lists hide those events on the homeserver. See [docs/relay-identities.md](docs/relay-identities.md).
 
 ## Non-bypassable controls
 

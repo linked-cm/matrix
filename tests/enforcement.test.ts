@@ -206,3 +206,24 @@ describe('relay enforcement contract', () => {
     ).toThrow(/allowDirectEncryptedRooms must be boolean/);
   });
 });
+
+describe('createModeratedRoomPowerLevels and relay identities', () => {
+  it('refuses a relay identity among the members (control: main ids are fine)', async () => {
+    const { createModeratedRoomPowerLevels } = await import('../src/backend/index.js');
+    expect(() =>
+      createModeratedRoomPowerLevels({ relayUserId: '@relay:x', memberUserIds: ['@p_r_abcdefghijklmnopqrstuvwxyz:x'] }),
+    ).toThrow(/relay identities/);
+    expect(createModeratedRoomPowerLevels({ relayUserId: '@relay:x', memberUserIds: ['@p_abcdefghijklmnopqrstuvwxyz:x', '!p_r_abcdefghijklmnopqrstuvwxyz:x'] }).users).toEqual({
+      '@relay:x': 100,
+      '@p_abcdefghijklmnopqrstuvwxyz:x': 0,
+      '!p_r_abcdefghijklmnopqrstuvwxyz:x': 0,
+    });
+  });
+
+  it('hasKeyAtAnyDepth handles large arrays without overflowing the stack', async () => {
+    const { hasKeyAtAnyDepth } = await import('../src/backend/enforcement.js');
+    const big = Array.from({ length: 250_000 }, () => 0);
+    expect(hasKeyAtAnyDepth(big, 'cm.linked.actor')).toBe(false);
+    expect(hasKeyAtAnyDepth([...big, { 'cm.linked.actor': { id: 'x' } }], 'cm.linked.actor')).toBe(true);
+  });
+});

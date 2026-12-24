@@ -1,3 +1,5 @@
+import { localpartOfMxid, isRelayIdentityLocalpart } from '../mxid.js';
+import { actorStampOf, isRecord, isTrustedRelaySender } from '../enforcement.js';
 import type {
   MatrixSessionRequest,
   MatrixSessionResponse,
@@ -5,6 +7,8 @@ import type {
 } from './routes.js';
 
 export const DEFAULT_MATRIX_ACTOR_FIELD = 'cm.linked.actor';
+/** @internal The enforced send route's default `maxContentBytes`. */
+export const DEFAULT_MAX_CONTENT_BYTES = 64 * 1024;
 
 export interface MatrixLogicalActor {
   /** Stable application identity (normally an MXID resolved from the verified WebID). */
@@ -105,8 +109,6 @@ const parsedBody = (body: unknown): unknown => {
   }
 };
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 const identityKeys = [
   'webId',
@@ -122,19 +124,75 @@ function hasIdentityKey(record: Record<string, unknown>): boolean {
   );
 }
 
-/** Whether `key` is an own property of any object nested in `value` (iterative: no stack depth limit). */
-function hasKeyAtAnyDepth(value: unknown, key: string): boolean {
+/**
+ * Whether `key` is an own property of any object nested in `value` (iterative: no stack depth limit).
+ * @internal Not part of the package entry.
+ */
+export function hasKeyAtAnyDepth(value: unknown, key: string): boolean {
   const pending: unknown[] = [value];
   while (pending.length) {
     const next = pending.pop();
     if (Array.isArray(next)) {
-      pending.push(...next);
+      for (const item of next) pending.push(item);
     } else if (isRecord(next)) {
-      if (Object.prototype.hasOwnProperty.call(next, key)) return true;
-      pending.push(...Object.values(next));
+      if (Object.hasOwn(next, key)) return true;
+      for (const item of Object.values(next)) pending.push(item);
     }
   }
   return false;
+}
+
+/**
+ * The id of the relay's author stamp in `content`, if it has one.
+ * @internal Not part of the package entry.
+ */
+export function stampIdOf(content: unknown, field: string = DEFAULT_MATRIX_ACTOR_FIELD): string | undefined {
+  return actorStampOf(content, field)?.id;
+}
+
+/** Reject `.`/`..` and control chars in values that `encodeURIComponent` already escapes (event/txn ids). */
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+const isSafePathValue = (value: string) =>
+  value !== '.' && value !== '..' && !CONTROL_CHARS.test(value);
+
+/** Reject `.`/`..`, separators, query/fragment delimiters, and control chars in room ids and event types. */
+const UNSAFE_SEGMENT = /[/?#\\\x00-\x1f\x7f]/;
+const isSafeSegment = (value: string) =>
+  isSafePathValue(value) && !UNSAFE_SEGMENT.test(value);
+
+/**
+ * What is wrong with a room id, or `undefined`.
+ * @internal Shared with the relay; not part of the package entry.
+ */
+export function roomIdProblem(roomId: unknown): string | undefined {
+  return typeof roomId === 'string' && roomId.startsWith('!') && roomId.length <= 512 && isSafeSegment(roomId)
+    ? undefined
+    : 'roomId is not a room id';
+}
+
+/**
+ * What is wrong with an outbound event's shape, or `undefined`: shared by the
+ * enforced send route and `sendAsRelayIdentity`.
+ * @internal Not part of the package entry.
+ */
+export function eventShapeProblem(
+  event: { roomId?: unknown; eventType?: unknown; content?: unknown; transactionId?: unknown },
+  maxContentBytes: number
+): string | undefined {
+  const { roomId, eventType, content, transactionId } = event;
+  const roomProblem = roomIdProblem(roomId);
+  if (roomProblem) return roomProblem;
+  if (typeof eventType !== 'string' || !eventType.trim() || eventType.length > 255 || !isSafeSegment(eventType)) return 'eventType is required';
+  if (!isRecord(content)) return 'content must be an object';
+  if (transactionId !== undefined && (typeof transactionId !== 'string' || transactionId.length > 255 || !isSafePathValue(transactionId))) {
+    return 'transactionId is not a transaction id';
+  }
+  try {
+    if (new TextEncoder().encode(JSON.stringify(content)).byteLength > maxContentBytes) return `content is over ${maxContentBytes} bytes`;
+  } catch {
+    return 'content is not JSON';
+  }
+  return undefined;
 }
 
 function parseEvent(
@@ -143,30 +201,13 @@ function parseEvent(
   actorContentField: string
 ): Omit<MatrixOutboundEvent, 'callerId' | 'actor'> | null {
   if (!isRecord(body) || hasIdentityKey(body)) return null;
-  const { roomId, eventType, content, transactionId } = body;
-  if (
-    typeof roomId !== 'string' ||
-    !roomId.startsWith('!') ||
-    roomId.length > 512 ||
-    typeof eventType !== 'string' ||
-    !eventType.trim() ||
-    eventType.length > 255 ||
-    !isRecord(content) ||
-    (transactionId !== undefined &&
-      (typeof transactionId !== 'string' || transactionId.length > 255))
-  ) {
-    return null;
-  }
-  try {
-    if (
-      new TextEncoder().encode(JSON.stringify(content)).byteLength >
-      maxContentBytes
-    ) {
-      return null;
-    }
-  } catch {
-    return null;
-  }
+  if (eventShapeProblem(body, maxContentBytes)) return null;
+  const { roomId, eventType, content, transactionId } = body as {
+    roomId: string;
+    eventType: string;
+    content: Record<string, unknown>;
+    transactionId?: string;
+  };
   // Only the relay stamps an actor. A stamp anywhere in the content, such as
   // inside an edit's `m.new_content`, is a client claiming someone's identity.
   if (hasKeyAtAnyDepth(content, actorContentField)) return null;
@@ -181,18 +222,19 @@ function parseEvent(
 /**
  * The event an outbound event acts on, when it changes someone's existing
  * event: the target of a redaction or of an `m.replace` edit. `null` means a
- * redaction that names no target. Reactions and replies are not changes.
+ * change that names no target. Reactions and replies are not changes.
+ * @internal Shared with the relay; not part of the package entry.
  */
-function changedEventOf(
+export function changedEventOf(
   event: Pick<MatrixOutboundEvent, 'eventType' | 'content'>
 ): string | null | undefined {
   if (event.eventType === 'm.room.redaction') {
     const redacts = event.content.redacts;
-    return typeof redacts === 'string' && redacts ? redacts : null;
+    return typeof redacts === 'string' && redacts && isSafePathValue(redacts) ? redacts : null;
   }
   const relation = event.content['m.relates_to'];
   if (isRecord(relation) && relation.rel_type === 'm.replace') {
-    return typeof relation.event_id === 'string' && relation.event_id
+    return typeof relation.event_id === 'string' && relation.event_id && isSafePathValue(relation.event_id)
       ? relation.event_id
       : null;
   }
@@ -203,20 +245,21 @@ function changedEventOf(
  * Logical author of a raw Matrix event, the way the client projects it: the
  * actor the relay stamped when one of `relayUserIds` sent the event, else the
  * Matrix sender. A stamp on an event a relay did not send is ignored.
+ *
+ * `relayIdentityServer`: also trust the stamp from that server's relay identities.
  */
 export function matrixEventActorOf(
   event: { sender?: unknown; content?: unknown },
-  options: { relayUserIds: Iterable<string>; actorContentField?: string }
+  options: {
+    relayUserIds: Iterable<string>;
+    actorContentField?: string;
+    relayIdentityServer?: string;
+  }
 ): string | undefined {
   const sender = typeof event?.sender === 'string' ? event.sender : undefined;
   if (!sender) return undefined;
-  const relays = new Set(options.relayUserIds);
-  if (!relays.has(sender) || !isRecord(event.content)) return sender;
-  const stamp =
-    event.content[options.actorContentField ?? DEFAULT_MATRIX_ACTOR_FIELD];
-  return isRecord(stamp) && typeof stamp.id === 'string' && stamp.id
-    ? stamp.id
-    : sender;
+  if (!isTrustedRelaySender(sender, new Set(options.relayUserIds), options.relayIdentityServer)) return sender;
+  return stampIdOf(event.content, options.actorContentField) ?? sender;
 }
 
 function failure(error: string, status = 403): MatrixEnforcementDecision {
@@ -270,7 +313,7 @@ export function createMatrixEnforcedSendHandler(
   }
   const actorContentField =
     options.actorContentField ?? DEFAULT_MATRIX_ACTOR_FIELD;
-  const maxContentBytes = options.maxContentBytes ?? 64 * 1024;
+  const maxContentBytes = options.maxContentBytes ?? DEFAULT_MAX_CONTENT_BYTES;
   const syntheticEventId =
     options.syntheticEventId ??
     (() => `$${crypto.randomUUID().replaceAll('-', '')}:relay`);
@@ -391,7 +434,13 @@ export function createModeratedRoomPowerLevels(
     );
   }
   const users: Record<string, number> = { [options.relayUserId]: relayLevel };
-  for (const id of options.memberUserIds ?? []) users[id] = memberLevel;
+  for (const id of options.memberUserIds ?? []) {
+    // A relay identity at the member level would read as muted; it gets its level when it first posts.
+    if (isRelayIdentityLocalpart(localpartOfMxid(id))) {
+      throw new Error('createModeratedRoomPowerLevels: relay identities are not members; leave them out');
+    }
+    users[id] = memberLevel;
+  }
   for (const id of options.administratorUserIds ?? []) users[id] = relayLevel;
   return {
     users,
