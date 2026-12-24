@@ -87,5 +87,10 @@ describe('isRelayIdentityMxid', () => {
     await expect(relayMxidFor('https://alice.example.org/me\n', pub)).rejects.toThrow();
     await expect(relayMxidFor('https://alice.example.org/me', { serverName: 'chat.example.org\n' })).rejects.toThrow();
     expect(isRelayIdentityMxid('@p_r_abcdefghijklmnopqrstuvwxyz:chat.example.org\n', 'chat.example.org\n')).toBe(false);
+    const { bridgeTarget } = await import('../src/backend/bridge.js');
+    for (const bad of ['chat/evil', 'chat?x', 'chat#x', 'chat@x', 'chat\\x', ':8448']) {
+      await expect(relayMxidFor('https://alice.example.org/me', { serverName: bad })).rejects.toThrow(/serverName/);
+      await expect(bridgeTarget('https://alice.example.org/me', { serverName: bad }, (m) => new Error(m))).rejects.toThrow(/serverName/);
+    }
   });
 });

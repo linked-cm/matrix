@@ -4,6 +4,17 @@ import { isRelayIdentityMxid } from './mxid.js';
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
+/** @internal UTF-8 byte length of a string. */
+export const utf8ByteLength = (value: string): number =>
+  new TextEncoder().encode(value).byteLength;
+
+/** @internal UTF-8 byte length of `JSON.stringify(value)`; throws `TypeError` if not JSON. */
+export function utf8JsonBytes(value: unknown): number {
+  const json = JSON.stringify(value);
+  if (json === undefined) throw new TypeError('value is not JSON');
+  return utf8ByteLength(json);
+}
+
 /** @internal Shared with client and backend enforcement; not part of the package entry. */
 export function isTrustedRelaySender(
   sender: string,
@@ -68,6 +79,14 @@ export function assertMatrixEnforcement(
   ) {
     throw new Error(
       'matrix enforcement allowDirectEncryptedRooms must be boolean'
+    );
+  }
+  if (
+    enforcement.actorContentField !== undefined &&
+    (typeof enforcement.actorContentField !== 'string' || !enforcement.actorContentField.trim())
+  ) {
+    throw new Error(
+      'matrix enforcement actorContentField must be a non-empty string'
     );
   }
   const policyId =

@@ -191,4 +191,45 @@ describe('client with relayIdentityServer', () => {
     expect(transport.messages(ROOM)[0]?.author.id).toBe(ALICE);
     transport.stop();
   });
+
+  it('hideIgnoredActors normalizes uppercase scheme, padding, and trailing slash on WebID stamps, and ignores blank namespace actorContentField', async () => {
+    const { mxidForWebId } = await import('../src/mxid.js');
+    const ME = 'https://id.example/me';
+    const BOB_WEBID = 'https://id.example/bob';
+    const BOB_MXID = await mxidForWebId(BOB_WEBID, SERVER);
+    ignored = [BOB_MXID];
+    const events = [
+      raw('$me_slash', BOT, stamped(`${ME}/`, 'mine')),
+      raw('$bob_upper', BOT, stamped('HTTPS://id.example/bob', 'upper')),
+      raw('$bob_space', BOT, stamped(' https://id.example/bob/ ', 'space')),
+    ];
+    const client = sdk.createClient({ baseUrl: HS, userId: MALLORY, accessToken: 't', deviceId: 'D' });
+    const room = new sdk.Room(ROOM, client, MALLORY);
+    room.currentState.setStateEvents([
+      new sdk.MatrixEvent({ type: 'm.room.power_levels', state_key: '', sender: BOT, room_id: ROOM, event_id: '$pl', content: { users: { [BOT]: 100 }, events_default: 50, users_default: 0 } }),
+      new sdk.MatrixEvent({ type: 'org.example.room', state_key: '', sender: BOT, room_id: ROOM, event_id: '$m', content: { tier: 'personal' } }),
+    ]);
+    const mapper = client.getEventMapper();
+    await room.addLiveEvents(events.map((e) => mapper(e as never)), { addToState: false } as never);
+    vi.spyOn(sdk.MatrixClient.prototype, 'getRooms').mockReturnValue([room]);
+    vi.spyOn(sdk.MatrixClient.prototype, 'getIgnoredUsers').mockReturnValue(ignored);
+    const t = await createMatrixMessaging(
+      {
+        webId: ME,
+        mxid: MALLORY,
+        accessToken: 't',
+        deviceId: 'D',
+        homeserverUrl: HS,
+        enforcement: { mode: 'relay', policyId: 'pol', sendRoute: '/api/send', actorContentField: FIELD },
+      },
+      { serverName: SERVER, botUserIds: [BOT], actorContentField: '   ' },
+      { relayIdentityServer: SERVER, hideIgnoredActors: true },
+    );
+    t.mutate(() => {});
+    // Own trailing-slash event shows immediately on tick 1; Bob's uppercase and padded WebIDs stay hidden.
+    expect(t.messages(ROOM).map((m) => m.id)).toEqual(['$me_slash']);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.messages(ROOM).map((m) => m.id)).toEqual(['$me_slash']);
+    t.stop();
+  });
 });

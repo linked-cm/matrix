@@ -6,13 +6,18 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_MATRIX_NAMESPACE } from '../config.js';
+import { isValidServerName } from '../mxid.js';
 import { matrixLocalpartFor, type MatrixIdDerivationConfig } from './mxid.js';
 
-export { isRecord } from '../enforcement.js';
+export { isRecord, utf8JsonBytes } from '../enforcement.js';
 
-/** UTF-8 byte length of `JSON.stringify(value)`. */
-export const utf8JsonBytes = (value: unknown): number =>
-  new TextEncoder().encode(JSON.stringify(value)).byteLength;
+/** Error thrown when `withTimeout` exceeds its deadline. */
+export class HostTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HostTimeoutError';
+  }
+}
 
 /** Race `task` against a timeout so a hung host callback cannot stall a queue. */
 export async function withTimeout<T>(task: Promise<T> | T, timeoutMs: number, message: string): Promise<T> {
@@ -21,7 +26,7 @@ export async function withTimeout<T>(task: Promise<T> | T, timeoutMs: number, me
     return await Promise.race([
       task,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+        timer = setTimeout(() => reject(new HostTimeoutError(message)), homeserverTimeout(timeoutMs));
       }),
     ]);
   } finally {
@@ -139,7 +144,7 @@ export const DEFAULT_HOMESERVER_TIMEOUT_MS = 10_000;
 const MAX_HOMESERVER_TIMEOUT_MS = 2_147_483_647;
 
 export const homeserverTimeout = (timeoutMs: unknown): number =>
-  typeof timeoutMs === 'number' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0
+  typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && Number.isInteger(timeoutMs) && timeoutMs > 0
     ? Math.min(timeoutMs, MAX_HOMESERVER_TIMEOUT_MS)
     : DEFAULT_HOMESERVER_TIMEOUT_MS;
 
@@ -237,6 +242,9 @@ export async function bridgeTarget(
   config: MatrixIdDerivationConfig & { serverName: string; registrationPath?: string },
   notConfigured: (message: string) => Error,
 ): Promise<{ asToken: string; mxid: string }> {
+  if (!isValidServerName(config?.serverName)) {
+    throw new Error('serverName must be a non-empty Matrix server name');
+  }
   const asToken = requireAsToken(config, notConfigured);
   const localpart = await matrixLocalpartFor(webId, config);
   return { asToken, mxid: `@${localpart}:${config.serverName}` };

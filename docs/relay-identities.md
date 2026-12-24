@@ -69,8 +69,15 @@ resent, so a person removed while their post is in flight stays out.
 
 Levels: an entry at or below `users_default` is a mute and is never raised.
 An entry above it but below a risen send level is raised. A send level at or
-above the lowest of `state_default`, the power-levels level, `redact`, `kick`
-and `ban` is refused.
+above the lowest of `state_default`, `redact`, `kick`, `ban`, explicit
+`events` levels for sensitive state events (including `m.room.power_levels`,
+`m.room.join_rules`, `m.room.member`, `m.room.encryption`, `m.room.tombstone`,
+`m.room.history_visibility`, `m.room.server_acl`, `m.room.guest_access`,
+`m.room.name`, `m.room.topic`, `m.room.avatar`, `m.room.canonical_alias`,
+`m.room.pinned_events`, `m.room.third_party_invite`, `m.space.child`,
+`m.policy.rule.user`, `m.policy.rule.room`, `m.policy.rule.server`), explicit
+`invite` above `max(0, users_default)`, or explicit `notifications.room` is
+refused.
 
 Edits and redactions go as the original's sender: the person's relay identity,
 or the bot for older bot-sent events whose stamp names the caller
@@ -90,7 +97,8 @@ redacted. Relay-identity requests, the host's `mayJoin`, `recordRelayIdentity`, 
 ignore calls (plus session cleanup) with `relayIdentities` on time out after
 `homeserverTimeoutMs` (default 10 s; values above 2,147,483,647 ms are capped
 at 2,147,483,647 ms; non-positive, fractional, or non-finite values fall back
-to 10 s); other main-account calls time out only when it is set.
+to 10 s); non-timeout errors thrown or rejected by `ignoredWebIdsFor` propagate
+unchanged; other main-account calls time out only when it is set.
 
 ## Leaving a room
 

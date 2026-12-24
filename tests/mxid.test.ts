@@ -648,4 +648,18 @@ describe('review fixes', () => {
       createMatrixSessionHandler({ resolveWebId, ensureSession, idDerivation: 'keyed', idKey: KEY_A }),
     ).not.toThrow();
   });
+
+  it('normalizes uppercase http/https schemes and validates serverName delimiters consistently', async () => {
+    const { canonicalWebId, isValidServerName } = await import('../src/mxid.js');
+    expect(canonicalWebId('HTTPS://alice.example.org/profile/')).toBe('https://alice.example.org/profile');
+    expect(canonicalWebId('HTTP://alice.example.org/profile/')).toBe('http://alice.example.org/profile');
+    expect(canonicalWebId(' https://alice.example.org/profile/ ')).toBe('https://alice.example.org/profile');
+    expect(isValidServerName('localhost:8448')).toBe(true);
+    expect(isValidServerName('[::1]:8448')).toBe(true);
+    for (const bad of ['', ':8448', 'a/b', 'a?b', 'a#b', 'a@b', 'a\\b', 'a b', 'a\nb']) {
+      expect(isValidServerName(bad)).toBe(false);
+      await expect(mxidForWebId(ALICE, bad)).rejects.toThrow(/serverName/);
+      await expect(matrixMxidFor(ALICE, { serverName: bad })).rejects.toThrow(/serverName/);
+    }
+  });
 });

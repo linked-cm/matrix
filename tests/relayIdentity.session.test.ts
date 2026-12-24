@@ -196,4 +196,43 @@ describe('the session route ends a relay identity login an injected bridge minte
     expect(fetchMock).not.toHaveBeenCalled();
     err.mockRestore();
   });
+
+  it('rejects flat ignore options beside config, blank enforcement.actorContentField, and strips CR/LF from refused RA logs', async () => {
+    for (const flat of [
+      { ignoredWebIdsFor: () => [] },
+      { managedIgnoresAccountDataType: 'cm.linked.custom' },
+    ]) {
+      expect(() =>
+        createMatrixSessionHandler({
+          resolveWebId: () => webIds[0],
+          config: { serverName: SERVER },
+          ...flat,
+        }),
+      ).toThrow(/must be set inside `config`/);
+    }
+    expect(() =>
+      createMatrixSessionHandler({
+        resolveWebId: () => webIds[0],
+        ensureSession: async () => relayIdentity,
+        enforcement: {
+          mode: 'relay',
+          policyId: 'pol',
+          sendRoute: '/api/send',
+          actorContentField: '   ',
+          assertActive: () => true,
+        },
+      }),
+    ).toThrow(/Matrix enforcement/);
+
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const handler = createMatrixSessionHandler({
+      resolveWebId: () => webIds[0],
+      ensureSession: async () => ({ ...relayIdentity, mxid: `${relayIdentity.mxid}\r\nforged`, accessToken: '' }),
+    });
+    const res = response();
+    await handler({ body: {} } as any, res);
+    expect(res.code).toBe(502);
+    expect(String(errSpy.mock.calls[0]?.[1] ?? '')).not.toMatch(/[\r\n]/);
+    errSpy.mockRestore();
+  });
 });

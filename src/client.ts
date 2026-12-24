@@ -40,7 +40,7 @@ import {
   type MatrixEnforcementRequirement,
   type MatrixEnforcementSession,
 } from './enforcement.js';
-import { isRelayIdentityMxid, mxidForWebId } from './mxid.js';
+import { canonicalWebId, isRelayIdentityMxid, mxidForWebId } from './mxid.js';
 
 export interface MatrixSessionInfo {
   webId: string;
@@ -81,7 +81,9 @@ export interface MatrixMessagingOptions {
    * edits and poll votes still show. Off by default. Unlike
    * `@linked.cm/messaging`'s `blockedAuthorIds`, which hides messages by
    * author, it also covers reactions, votes, edits and typing, and needs no
-   * MXIDs from the host (keyed hosts have none in the browser).
+   * MXIDs from the host. In `keyed` mode, hosts must stamp main MXIDs (not raw
+   * WebIDs) on `cm.linked.actor`, because the browser lacks the HMAC key and
+   * cannot derive a keyed MXID from a raw WebID.
    */
   hideIgnoredActors?: boolean;
   /** Trust the author stamp from this server's relay identities, as from `botUserIds`. */
@@ -164,6 +166,17 @@ function snapshotRoom(
   onUnresolvedWebId?: (webId: string) => void,
   myWebId?: string
 ): RoomSnapshot {
+  const normalizeWebIdKey = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return undefined;
+    try {
+      return canonicalWebId(trimmed);
+    } catch {
+      return trimmed.replace(/\/+$/, '');
+    }
+  };
+  const normalizedMyWebId = normalizeWebIdKey(myWebId);
   const trusted: TrustedRelays = { bots, relayIdentityServer };
   const isIgnored = (sender: string) =>
     sender !== myMxid && !!ignored?.has(sender);
@@ -177,13 +190,16 @@ function snapshotRoom(
     ) {
       return true;
     }
-    if (ignored && ignored.size > 0 && /^https?:\/\//i.test(sender) && sender !== myWebId) {
-      const derived = webIdToMxid?.get(sender);
-      if (derived === undefined) {
-        onUnresolvedWebId?.(sender);
-        return true; // Fail closed until public-mode WebCrypto derivation completes.
+    if (ignored && ignored.size > 0) {
+      const lookupKey = normalizeWebIdKey(sender);
+      if (lookupKey && lookupKey !== normalizedMyWebId) {
+        const derived = webIdToMxid?.get(lookupKey);
+        if (derived === undefined) {
+          onUnresolvedWebId?.(lookupKey);
+          return true; // Fail closed until public-mode WebCrypto derivation completes.
+        }
+        if (derived && isIgnored(derived)) return true;
       }
-      if (derived && isIgnored(derived)) return true;
     }
     return false;
   };
@@ -312,12 +328,17 @@ export async function createMatrixMessaging(
   options: MatrixMessagingOptions = {}
 ): Promise<Messaging & { stop(): void }> {
   assertMatrixEnforcement(session, options.requireEnforcement);
+  const hasNamespaceActorField =
+    typeof namespace.actorContentField === 'string' &&
+    namespace.actorContentField.trim().length > 0;
   const config = resolveMatrixNamespace(
-    namespace.actorContentField === undefined &&
+    !hasNamespaceActorField &&
       typeof session.enforcement?.actorContentField === 'string' &&
       session.enforcement.actorContentField.trim()
       ? { ...namespace, actorContentField: session.enforcement.actorContentField }
-      : namespace
+      : hasNamespaceActorField
+        ? namespace
+        : { ...namespace, actorContentField: undefined }
   );
   const bots = new Set(config.botUserIds);
   const sdk = await import('matrix-js-sdk');
@@ -361,17 +382,28 @@ export async function createMatrixMessaging(
   let stopped = false;
 
   const resolveWebId = (webId: string) => {
-    if (stopped || pendingWebIds.has(webId) || webIdToMxid.has(webId)) return;
-    pendingWebIds.add(webId);
-    void mxidForWebId(webId, config.serverName).then(
+    let key: string;
+    try {
+      key = canonicalWebId(webId);
+    } catch {
+      key = webId.trim().replace(/\/+$/, '');
+      if (!stopped && !webIdToMxid.has(key)) {
+        webIdToMxid.set(key, '');
+        reproject();
+      }
+      return;
+    }
+    if (stopped || pendingWebIds.has(key) || webIdToMxid.has(key)) return;
+    pendingWebIds.add(key);
+    void mxidForWebId(key, config.serverName).then(
       (mxid) => {
-        pendingWebIds.delete(webId);
-        webIdToMxid.set(webId, mxid);
+        pendingWebIds.delete(key);
+        webIdToMxid.set(key, mxid);
         if (!stopped) reproject();
       },
       () => {
-        pendingWebIds.delete(webId);
-        webIdToMxid.set(webId, '');
+        pendingWebIds.delete(key);
+        webIdToMxid.set(key, '');
         if (!stopped) reproject();
       }
     );

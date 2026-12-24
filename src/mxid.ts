@@ -52,9 +52,13 @@ function base32(bytes: Uint8Array, chars: number): string {
 }
 
 // eslint-disable-next-line no-control-regex
-const UNSAFE_SERVER_NAME = /\s|[\u0000-\u001f\u007f]/;
-const isValidServerName = (serverName: unknown): serverName is string =>
-  typeof serverName === 'string' && serverName.length > 0 && !UNSAFE_SERVER_NAME.test(serverName);
+const UNSAFE_SERVER_NAME = /[\s/?#@\\\u0000-\u001f\u007f]/;
+/** @internal True for a non-empty Matrix server name free of separators and control characters. */
+export const isValidServerName = (serverName: unknown): serverName is string =>
+  typeof serverName === 'string' &&
+  serverName.length > 0 &&
+  !serverName.startsWith(':') &&
+  !UNSAFE_SERVER_NAME.test(serverName);
 
 /**
  * Canonicalize before hashing so trailing-slash drift can't fork identities.
@@ -66,19 +70,20 @@ export function canonicalWebId(webId: string): string {
     throw new Error('webId must be an absolute IRI');
   }
   const trimmed = webId.trim();
-  if (!/^https?:\/\//.test(trimmed)) {
+  if (!/^https?:\/\//i.test(trimmed)) {
     throw new Error('webId must be an absolute IRI');
   }
+  const normalized = trimmed.replace(/^https?:\/\//i, (scheme) => scheme.toLowerCase());
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(normalized);
   } catch {
     throw new Error('webId must be an absolute IRI');
   }
   if (!parsed.hostname) {
     throw new Error('webId must be an absolute IRI');
   }
-  return trimmed.replace(/\/+$/, '');
+  return normalized.replace(/\/+$/, '');
 }
 
 function prefixedLocalpart(prefix: string, digest: ArrayBuffer): string {

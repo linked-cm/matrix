@@ -178,7 +178,10 @@ async function mintSession(
     );
   }
   const accessToken = session.json.access_token as string;
-  const deviceId = typeof session.json.device_id === 'string' && session.json.device_id ? session.json.device_id : undefined;
+  const deviceId =
+    typeof session.json.device_id === 'string' && session.json.device_id.trim()
+      ? session.json.device_id.trim()
+      : undefined;
 
   // WebID on the Matrix account: chat identity resolves back to linked data.
   // Account data is per-user server-side storage; the write is idempotent and

@@ -199,4 +199,64 @@ describe('relayIdentities needs recordRelayIdentity', () => {
     // Queue must not stay deadlocked after ignoredWebIdsFor timed out.
     expect((await setMatrixIgnore(ALICE, BOB, true, on)).status).toBe('updated');
   });
+
+  it('rethrows non-timeout ignoredWebIdsFor errors unchanged, wraps real timeouts, treats omitted users as corrupted when own/target exist, and validates recordType before source()', async () => {
+    const { ensureMatrixSession } = await import('../src/backend/index.js');
+    const { reconcileMatrixIgnoresForMint } = await import('../src/backend/ignores.js');
+    const hs = accountDataHomeserver([A]);
+    vi.stubGlobal('fetch', hs.fetchMock);
+
+    // Non-timeout sync throw and async rejection are NOT mislabeled as timed out.
+    const syncErr = new Error('db offline sync');
+    await expect(
+      reconcileMatrixIgnoresForMint(
+        ALICE,
+        () => {
+          throw syncErr;
+        },
+        { ...on, homeserverTimeoutMs: 50 },
+      ),
+    ).rejects.toBe(syncErr);
+    const asyncErr = new Error('db offline async');
+    await expect(
+      ensureMatrixSession(ALICE, {
+        ...on,
+        homeserverTimeoutMs: 50,
+        ignoredWebIdsFor: async () => {
+          throw asyncErr;
+        },
+      }),
+    ).rejects.toHaveProperty('cause', asyncErr);
+
+    // Real timeout still wraps as MatrixIgnoreError('unreachable', '... timed out').
+    await expect(
+      reconcileMatrixIgnoresForMint(ALICE, () => new Promise<string[]>(() => undefined), { ...on, homeserverTimeoutMs: 25 }),
+    ).rejects.toMatchObject({ kind: 'unreachable', message: 'Matrix ignore failed: ignoredWebIdsFor timed out' });
+
+    // Omitted `users` when `own`/`target` exist is treated as corrupted (preserves manual ignores).
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const manual = '@p_manual000000000000000000:chat.example.org';
+    const { matrixMxidFor, relayMxidFor } = await import('../src/backend/index.js');
+    const [b, br] = await Promise.all([matrixMxidFor(BOB, on), relayMxidFor(BOB, on)]);
+    hs.set(A, 'm.ignored_user_list', { ignored_users: { [b]: {}, [br]: {}, [manual]: {} } });
+    hs.set(A, 'cm.linked.managed_ignores', { own: [manual], target: [b, br] });
+    await reconcileMatrixIgnores(ALICE, [], on);
+    expect(warn).toHaveBeenCalled();
+    expect(Object.keys(hs.get(A, 'm.ignored_user_list')?.ignored_users ?? {}).sort()).toEqual([manual]);
+    warn.mockRestore();
+
+    // Whitespace managedIgnoresAccountDataType rejected BEFORE source() runs.
+    let sourceCalled = false;
+    await expect(
+      reconcileMatrixIgnoresForMint(
+        ALICE,
+        () => {
+          sourceCalled = true;
+          return [];
+        },
+        { ...on, managedIgnoresAccountDataType: ' m.ignored_user_list ' },
+      ),
+    ).rejects.toThrow(TypeError);
+    expect(sourceCalled).toBe(false);
+  });
 });

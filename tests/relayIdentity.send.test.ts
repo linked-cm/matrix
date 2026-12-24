@@ -1499,4 +1499,219 @@ describe('final review items', () => {
     const sentTxn = decodeURIComponent(sendReq!.path.split('/').pop()!);
     expect(sentTxn.length).toBeLessThanOrEqual(255);
   });
+
+  it('handles deep JSON iteratively, checks bytes before JSON.parse, separates botTxnId domains, and validates serverName/404/invite/sensitive events', async () => {
+    const { createHash } = await import('node:crypto');
+    const { hs } = setup();
+
+    // Iterative canonicalJson handles depth 4,000 (~8 KB) without RangeError.
+    hs.intercept(({ method, path }) => {
+      if (method === 'PUT' && path.includes('/send/')) return hs.json(200, { event_id: '$deep' });
+    });
+    let nested: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 4000; i++) nested = { a: nested };
+    const deep = await sendAsRelayIdentity(
+      { ...post(ALICE, A, 'deep', 'deep-txn'), content: { msgtype: 'm.text', body: 'deep', [ACTOR]: { id: A }, nested } },
+      config,
+      allow,
+    );
+    expect(deep).toMatchObject({ eventId: '$deep', via: 'relay-identity' });
+
+    // Oversized content is rejected before JSON.parse is called.
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    await expect(
+      sendAsRelayIdentity(post(ALICE, A, 'x'.repeat(70_000), 'big-txn'), config, allow),
+    ).rejects.toMatchObject({ kind: 'invalid' });
+    expect(parseSpy).not.toHaveBeenCalled();
+    parseSpy.mockRestore();
+
+    // Invalid serverName throws MatrixRelayIdentityError('invalid').
+    await expect(
+      sendAsRelayIdentity(post(ALICE, A, 'hi', 'bad-srv'), { ...config, serverName: 'chat/evil' }, allow),
+    ).rejects.toMatchObject({ kind: 'invalid' });
+
+    // Non-M_NOT_FOUND 404 on original event throws refused (not not-own-event).
+    const redact = (webId: string, target: string, txnId: string) =>
+      post(webId, '', '', txnId, { eventType: 'm.room.redaction', content: { redacts: target, reason: 'oops' } });
+    hs.intercept(({ method, path }) => {
+      if (method === 'GET' && path.endsWith('/event/$html404')) return new Response('not found', { status: 404 });
+    });
+    await expect(sendAsRelayIdentity(redact(ALICE, '$html404', 'nf-1'), config, allow)).rejects.toMatchObject({
+      kind: 'refused',
+      status: 404,
+      step: 'original',
+    });
+
+    // Domain separation: 219-char txnId and its SHA-256 hex never collide on bot-room-full.
+    resetRelayIdentityCachesForTests();
+    const full = setup({ users: Object.fromEntries(Array.from({ length: 560 }, (_, i) => [`@p_r_u${String(i).padStart(25, 'a')}:${SERVER}`, 50])) });
+    const long219 = 'a'.repeat(219);
+    const hexSha = createHash('sha256').update(long219).digest('hex');
+    const r1 = await sendAsRelayIdentity(post(ALICE, A, 'first', long219), config, allow);
+    const r2 = await sendAsRelayIdentity(post(ALICE, A, 'second', hexSha), config, allow);
+    expect(r1.via).toBe('bot-room-full');
+    expect(r2.via).toBe('bot-room-full');
+    expect(r2.eventId).not.toBe(r1.eventId);
+    expect(full.room.events).toHaveLength(2);
+    // Percent-heavy txnId exceeding URL-encoded 255 bytes is hashed.
+    await sendAsRelayIdentity(post(ALICE, A, 'pct', '%'.repeat(100)), config, allow);
+    const pctSend = full.hs.requests.filter((r) => r.method === 'PUT' && r.path.includes('/send/')).pop()!;
+    expect(decodeURIComponent(pctSend.path.split('/').pop()!).length).toBeLessThanOrEqual(255);
+
+    // Explicit invite: 0 when users_default: -1 succeeds (matches omitted invite); sensitive events block sendLevel 50.
+    resetRelayIdentityCachesForTests();
+    const s3 = setup({ users_default: -1, events_default: 0, invite: 0 });
+    expect((await sendAsRelayIdentity(post(ALICE, A, 'inv0', 'inv-0'), config, { ...allow, sendLevel: 0 })).via).toBe('relay-identity');
+    for (const evType of ['m.room.third_party_invite', 'm.space.child', 'm.policy.rule.user', 'm.policy.rule.room', 'm.policy.rule.server']) {
+      resetRelayIdentityCachesForTests();
+      setup({ events: { 'm.room.power_levels': 100, [evType]: 50 } });
+      await expect(sendAsRelayIdentity(post(ALICE, A, 'sens', `s-${evType}`), config, allow)).rejects.toMatchObject({ kind: 'forbidden' });
+    }
+    expect(s3.room.levels.invite).toBe(0);
+    expect(s3.room.events).toHaveLength(1);
+  });
+
+  it('lets listed RA raise past 30KB users cap, propagates givingUp 413, guards parseLevels restore, tracks needsLogout on devices/non-2xx, and unpoisons inFlight', async () => {
+    // Listed RA raising 60 -> 100 (1 extra byte) succeeds in >30KB users map while within MAX_EVENT_BYTES.
+    const filler: Record<string, number> = { [RA]: 60 };
+    let i = 0;
+    while (new TextEncoder().encode(JSON.stringify(filler)).byteLength < 30_100) {
+      filler[`@p_r_f${String(i++).padStart(25, 'b')}:${SERVER}`] = 50;
+    }
+    const { room: bigRoom } = setup({
+      users: filler,
+      events_default: 100,
+      state_default: 150,
+      redact: 150,
+      kick: 150,
+      ban: 150,
+      invite: 150,
+      events: { 'm.room.power_levels': 150 },
+      notifications: { room: 150 },
+    });
+    expect((await sendAsRelayIdentity(post(ALICE, A, 'raise', 'raise-1'), config, allow)).via).toBe('relay-identity');
+    expect(bigRoom.levels.users[RA]).toBe(100);
+
+    // givingUp restore write returning 413 is NOT swallowed into bot-room-full.
+    resetRelayIdentityCachesForTests();
+    const sGive = setup();
+    let puts = 0;
+    sGive.hs.intercept(({ method, path, body }) => {
+      if (method === 'PUT' && path === `/rooms/${ROOM}/state/m.room.power_levels/`) {
+        puts += 1;
+        if (puts === 4) return sGive.hs.json(413, { errcode: 'M_TOO_LARGE' });
+        const prev = { ...sGive.room.levels, [`c${puts}`]: puts };
+        const evId = `$pl_${puts}`;
+        sGive.room.levels = structuredClone(body as Record<string, unknown>);
+        sGive.hs.intercept((r2) => {
+          if (r2.method === 'GET' && r2.path.endsWith(`/event/${evId}`)) {
+            return sGive.hs.json(200, { event_id: evId, sender: BOT, type: 'm.room.power_levels', state_key: '', content: body, unsigned: { prev_content: prev } });
+          }
+        });
+        return sGive.hs.json(200, { event_id: evId });
+      }
+    });
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'g', 'give-413'), config, allow)).rejects.toMatchObject({
+      kind: 'refused',
+      status: 413,
+      step: 'levels-write',
+    });
+
+    // parseLevels throw does not clobber concurrent M2 and throws step: 'levels-write' without status 200.
+    resetRelayIdentityCachesForTests();
+    const sPl = setup();
+    let plPuts = 0;
+    const origLevels = structuredClone(sPl.room.levels);
+    sPl.hs.intercept(({ method, path, body }) => {
+      if (method === 'PUT' && path === `/rooms/${ROOM}/state/m.room.power_levels/`) {
+        plPuts += 1;
+        const m1 = { ...origLevels, events_default: 'oops' };
+        sPl.room.levels = { ...origLevels, events_default: 50, concurrentM2: true };
+        sPl.hs.intercept((r2) => {
+          if (r2.method === 'GET' && r2.path.endsWith('/event/$pl_race')) {
+            return sPl.hs.json(200, { event_id: '$pl_race', sender: BOT, type: 'm.room.power_levels', state_key: '', content: body, unsigned: { prev_content: m1 } });
+          }
+        });
+        return sPl.hs.json(200, { event_id: '$pl_race' });
+      }
+    });
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'r', 'pl-race'), config, allow)).rejects.toMatchObject({
+      kind: 'refused',
+      step: 'levels-write',
+      status: undefined,
+    });
+    expect(plPuts).toBe(1);
+    expect((sPl.room.levels as Record<string, unknown>).concurrentM2).toBe(true);
+
+    // M_USER_IN_USE + /devices non-empty + /logout/all fails marks needsLogout; non-2xx /register leaking token logs out.
+    resetRelayIdentityCachesForTests();
+    const sReg = setup();
+    let regCount = 0;
+    let logoutCount = 0;
+    let devCount = 0;
+    sReg.hs.intercept(({ method, path }) => {
+      if (method === 'POST' && path === '/register') {
+        regCount += 1;
+        return regCount === 1
+          ? sReg.hs.json(400, { errcode: 'M_USER_IN_USE' })
+          : sReg.hs.json(400, { errcode: 'M_USER_IN_USE', access_token: 'leak' });
+      }
+      if (method === 'GET' && path === '/devices') {
+        devCount += 1;
+        return sReg.hs.json(200, { devices: [{ device_id: 'STALE' }] });
+      }
+      if (method === 'POST' && path === '/logout/all') {
+        logoutCount += 1;
+        return logoutCount <= 2 ? sReg.hs.json(500, {}) : sReg.hs.json(200, {});
+      }
+    });
+    await expect(sendAsRelayIdentity(post(ALICE, A, '1', 'nl-1'), config, allow)).rejects.toMatchObject({ step: 'register' });
+    await expect(sendAsRelayIdentity(post(ALICE, A, '2', 'nl-2'), config, allow)).rejects.toMatchObject({ step: 'register' });
+    expect(devCount).toBe(1);
+    expect(logoutCount).toBe(2);
+    expect((await sendAsRelayIdentity(post(ALICE, A, '3', 'nl-3'), config, allow)).via).toBe('relay-identity');
+    expect(devCount).toBe(1);
+
+    // inFlight: mutable mayJoin drift, sendLevel mismatch, and unpoisoned Call 2 when Call 1 rejects forbidden.
+    resetRelayIdentityCachesForTests();
+    setup();
+    let allowed = false;
+    let release!: () => void;
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((r) => { enteredResolve = r; });
+    const sharedMayJoin = vi.fn(() => {
+      const snap = allowed;
+      enteredResolve();
+      return snap ? Promise.resolve(true) : new Promise<boolean>((r) => { release = () => r(false); });
+    });
+    const p1 = sendAsRelayIdentity(post(ALICE, A, 'same', 'inf-1'), config, { mayJoin: sharedMayJoin });
+    await entered;
+    allowed = true;
+    const p2 = sendAsRelayIdentity(post(ALICE, A, 'same', 'inf-1'), config, { mayJoin: sharedMayJoin });
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    const [r1, r2] = await Promise.allSettled([p1, p2]);
+    expect(r1.status).toBe('rejected');
+    expect(r2.status).toBe('fulfilled');
+
+    resetRelayIdentityCachesForTests();
+    setup({ events_default: 50, events: { 'm.room.power_levels': 100 } });
+    let releaseLvl!: () => void;
+    let enteredLvl!: () => void;
+    const lvlReady = new Promise<void>((r) => { enteredLvl = r; });
+    const l1 = sendAsRelayIdentity(post(ALICE, A, 'same', 'inf-lvl'), config, {
+      mayJoin: () => {
+        enteredLvl();
+        return new Promise<boolean>((r) => { releaseLvl = () => r(true); });
+      },
+      sendLevel: 100,
+    });
+    await lvlReady;
+    const l2 = sendAsRelayIdentity(post(ALICE, A, 'same', 'inf-lvl'), config, { mayJoin: () => true, sendLevel: 50 });
+    await new Promise((r) => setTimeout(r, 10));
+    releaseLvl();
+    const [lr1, lr2] = await Promise.allSettled([l1, l2]);
+    expect(lr1.status).toBe('rejected');
+    expect(lr2.status).toBe('fulfilled');
+  });
 });

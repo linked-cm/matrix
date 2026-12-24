@@ -11,6 +11,7 @@ import {
   DEFAULT_HOMESERVER_TIMEOUT_MS,
   homeserverCaller,
   homeserverTimeout,
+  HostTimeoutError,
   type HsResult,
   isRecord,
   MatrixBridgeError,
@@ -126,10 +127,13 @@ async function readRecord(target: Target) {
   };
   const owned = set(users);
   // Without a readable `users`, a missing `own` or `target` means unknown, not empty.
+  // Likewise, omitting `users` while `own` or `target` is present means the claims field
+  // is missing and the record must be treated as corrupted.
+  const missingUsers = users === undefined && (own !== undefined || wanted !== undefined);
   const record = {
-    users: owned,
-    own: own === undefined && !owned ? undefined : set(own),
-    target: wanted === undefined ? owned && new Set(owned) : set(wanted),
+    users: missingUsers ? undefined : owned,
+    own: own === undefined && (missingUsers || !owned) ? undefined : set(own),
+    target: wanted === undefined ? (missingUsers ? undefined : owned && new Set(owned)) : set(wanted),
     rest,
   };
   if (!record.users || !record.own || !record.target) {
@@ -272,11 +276,20 @@ function assertRelayRecording(config: MatrixBridgeConfig): void {
   if (missingRelayRecorder(config)) throw new MatrixIgnoreError('not-configured', `Matrix ignore failed: ${RELAY_RECORDER_REQUIRED}`);
 }
 
-async function targetFor(webId: string, config: MatrixBridgeConfig): Promise<Target> {
-  const recordType = config.managedIgnoresAccountDataType ?? DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA;
-  if (recordType === IGNORED_USER_LIST) {
+function recordTypeOf(config: MatrixBridgeConfig): string {
+  const raw = config.managedIgnoresAccountDataType;
+  if (raw === undefined) return DEFAULT_MANAGED_IGNORES_ACCOUNT_DATA;
+  if (typeof raw !== 'string' || !raw.trim() || raw.trim() !== raw) {
+    throw new TypeError('managedIgnoresAccountDataType must be a non-empty string without surrounding whitespace');
+  }
+  if (raw === IGNORED_USER_LIST) {
     throw new TypeError(`managedIgnoresAccountDataType must not equal ${IGNORED_USER_LIST}`);
   }
+  return raw;
+}
+
+async function targetFor(webId: string, config: MatrixBridgeConfig): Promise<Target> {
+  const recordType = recordTypeOf(config);
   const { asToken, mxid } = await bridgeTarget(webId, config, (message) => new MatrixIgnoreError('not-configured', message));
   return {
     asToken,
@@ -303,6 +316,7 @@ export function setMatrixIgnore(
     const from = personWebId(fromWebId, 'setMatrixIgnore');
     const to = otherWebId(toWebId);
     if (from === to) throw new TypeError('setMatrixIgnore requires two different people');
+    recordTypeOf(config);
     assertRelayRecording(config);
     return serializedFor(queueKey(from, config), async () => {
       const target = await targetFor(from, config);
@@ -348,6 +362,7 @@ function reconcile(
 ): Promise<MatrixIgnoreResult> {
   try {
     const person = personWebId(webId, 'reconcileMatrixIgnores');
+    recordTypeOf(config);
     assertRelayRecording(config);
     return serializedFor(queueKey(person, config), async () => {
       // A deferred source is read inside the queue, ordered with other changes.
@@ -355,12 +370,17 @@ function reconcile(
       const readSource = async () => {
         if (typeof source !== 'function') return source;
         if (timeoutMs === undefined) return webIdsOf(await source(), person);
+        const pending = source();
+        let raw: Iterable<string>;
         try {
-          return webIdsOf(await withTimeout(source(), homeserverTimeout(timeoutMs), 'ignoredWebIdsFor timed out'), person);
+          raw = await withTimeout(pending, homeserverTimeout(timeoutMs), 'ignoredWebIdsFor timed out');
         } catch (cause) {
-          if (cause instanceof MatrixIgnoreError) throw cause;
-          throw new MatrixIgnoreError('unreachable', 'Matrix ignore failed: ignoredWebIdsFor timed out', { cause });
+          if (cause instanceof HostTimeoutError) {
+            throw new MatrixIgnoreError('unreachable', 'Matrix ignore failed: ignoredWebIdsFor timed out', { cause });
+          }
+          throw cause;
         }
+        return webIdsOf(raw, person);
       };
       const others = await readSource();
       const target = await targetFor(person, config);

@@ -279,4 +279,99 @@ describe('createModeratedRoomPowerLevels and relay identities', () => {
     );
     expect(status).toBe(400);
   });
+
+  it('snapshots pre-parsed JSON without structuredClone, blocks getter/Map/mutation bypasses, and validates power/field rules', async () => {
+    const {
+      createMatrixEnforcedSendHandler,
+      createModeratedRoomPowerLevels,
+      eventShapeProblem,
+      matrixEventActorOf,
+      roomIdProblem,
+    } = await import('../src/backend/enforcement.js');
+    const { assertMatrixEnforcement, utf8JsonBytes } = await import('../src/enforcement.js');
+    const { readFileSync } = await import('node:fs');
+
+    expect(() => utf8JsonBytes(undefined)).toThrow(TypeError);
+    expect(() => createModeratedRoomPowerLevels({ relayUserId: '@relay:x', memberLevel: 0, stateLevel: 0 })).toThrow();
+    expect(roomIdProblem('!   ')).toBeDefined();
+    expect(eventShapeProblem({ roomId: '!r:x', eventType: ' m.room.message', content: {} }, 1024)).toBeDefined();
+    expect(eventShapeProblem({ roomId: '!r:x', eventType: 'm.room.message', content: {}, transactionId: 't1 ' }, 1024)).toBeDefined();
+    expect(
+      matrixEventActorOf(
+        { sender: '@relay:x', content: { 'cm.linked.actor': { id: '@a:x' }, '': { id: '@spoof:x' } } },
+        { relayUserIds: ['@relay:x'], actorContentField: '   ' },
+      ),
+    ).toBe('@a:x');
+    expect(() =>
+      assertMatrixEnforcement(
+        { enforcement: { mode: 'relay', policyId: 'p', sendRoute: '/send', actorContentField: '   ' } },
+        true,
+      ),
+    ).toThrow(/actorContentField/);
+
+    const dispatched: Array<Record<string, unknown>> = [];
+    const makeHandler = (extra: Partial<Parameters<typeof createMatrixEnforcedSendHandler>[0]> = {}) =>
+      createMatrixEnforcedSendHandler({
+        resolveWebId: () => 'https://id.example/a',
+        resolveActor: () => ({ id: '@a:x' }),
+        authorize: () => ({ allowed: true }),
+        resolveEventActor: () => '@a:x',
+        controls: [{ id: 'c1', evaluate: () => ({ allowed: true }) }],
+        dispatch: (ev) => {
+          dispatched.push(ev as unknown as Record<string, unknown>);
+          return { eventId: '$e1' };
+        },
+        maxContentBytes: 512,
+        ...extra,
+      });
+    const call = async (h: ReturnType<typeof makeHandler>, body: unknown) => {
+      let status = 0;
+      const res = { status(c: number) { status = c; return this; }, json() { return this; } };
+      await h({ body }, res);
+      return status;
+    };
+
+    // Non-cloneable pre-parsed bodies (function, Symbol, toJSON) never throw DataCloneError.
+    const h = makeHandler();
+    expect(await call(h, { roomId: '!r:x', eventType: 'm.room.message', content: { body: 'ok', fn: () => {} } })).toBe(200);
+    expect(await call(h, { roomId: '!r:x', eventType: 'm.room.message', content: { body: 'ok', sym: Symbol('s') } })).toBe(200);
+    expect(
+      await call(h, {
+        roomId: '!r:x',
+        eventType: 'm.room.message',
+        content: { body: 'ok', toJSON: () => ({ body: 'ok', 'cm.linked.actor': { id: '@victim:x' } }) },
+      }),
+    ).toBe(400);
+
+    // Stateful getter and Map cannot smuggle a nested actor stamp.
+    let reads = 0;
+    const getterContent: Record<string, unknown> = { body: 'ok' };
+    Object.defineProperty(getterContent, 'm.new_content', {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return reads === 1 ? { body: 'clean' } : { body: 'evil', 'cm.linked.actor': { id: '@victim:x' } };
+      },
+    });
+    expect(await call(h, { roomId: '!r:x', eventType: 'm.room.message', content: getterContent })).toBe(200);
+    expect(reads).toBe(1);
+    expect(await call(h, { roomId: '!r:x', eventType: 'm.room.message', content: { body: 'ok', m: new Map([['cm.linked.actor', 1]]) } })).toBe(200);
+
+    // Post-parse mutation in authorize or controls (nested stamp, oversize, roomId, actor.id) returns 400.
+    for (const mutate of [
+      (ev: any) => { ev.content['m.new_content'] = { 'cm.linked.actor': { id: '@victim:x' } }; },
+      (ev: any) => { ev.content.body = 'x'.repeat(600); },
+      (ev: any) => { ev.roomId = '!other:x'; },
+      (ev: any) => { ev.actor = { id: '@victim:x' }; },
+    ]) {
+      const hAuth = makeHandler({ authorize: (ev) => { mutate(ev); return { allowed: true }; } });
+      const hCtrl = makeHandler({ controls: [{ id: 'm', evaluate: (ev) => { mutate(ev); return { allowed: true }; } }] });
+      expect(await call(hAuth, { roomId: '!r:x', eventType: 'm.room.message', content: { body: 'ok' } })).toBe(400);
+      expect(await call(hCtrl, { roomId: '!r:x', eventType: 'm.room.message', content: { body: 'ok' } })).toBe(400);
+    }
+
+    // backend/enforcement source must not import bridge.js or node: builtins.
+    const src = readFileSync(new URL('../src/backend/enforcement.ts', import.meta.url), 'utf8');
+    expect(src).not.toMatch(/from\s+['"](?:\.\/bridge\.js|node:)/);
+  });
 });
