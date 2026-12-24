@@ -167,8 +167,9 @@ const isSafeSegment = (value: string) =>
 export function roomIdProblem(roomId: unknown): string | undefined {
   return typeof roomId === 'string' &&
     roomId.startsWith('!') &&
-    roomId.slice(1).trim().length > 0 &&
+    roomId.length > 1 &&
     roomId.length <= 512 &&
+    !/\s/.test(roomId) &&
     isSafeSegment(roomId)
     ? undefined
     : 'roomId is not a room id';
@@ -405,6 +406,7 @@ export function createMatrixEnforcedSendHandler(
     }
     const revalidate = (): Record<string, unknown> | null => {
       if (
+        event.callerId !== callerId ||
         event.roomId !== expectedRoomId ||
         event.eventType !== expectedEventType ||
         event.transactionId !== expectedTransactionId ||
@@ -433,9 +435,11 @@ export function createMatrixEnforcedSendHandler(
         .status(authorization.status ?? 403)
         .json({ error: authorization.error ?? 'forbidden' });
     }
-    if (!revalidate()) {
+    const verifiedAfterAuth = revalidate();
+    if (!verifiedAfterAuth) {
       return res.status(400).json({ error: 'invalid-matrix-event' });
     }
+    event.content = verifiedAfterAuth;
 
     // Ownership: a member may redact or edit only their own events here (checked after room authorization).
     if (targetId !== undefined) {
@@ -462,7 +466,14 @@ export function createMatrixEnforcedSendHandler(
       } catch {
         decision = failure('matrix-control-unavailable', 503);
       }
-      if (decision.allowed) continue;
+      if (decision.allowed) {
+        const verifiedAfterControl = revalidate();
+        if (!verifiedAfterControl) {
+          return res.status(400).json({ error: 'invalid-matrix-event' });
+        }
+        event.content = verifiedAfterControl;
+        continue;
+      }
       try {
         await options.onDenied?.(event, decision, control.id);
       } catch {
@@ -524,7 +535,12 @@ export function createModeratedRoomPowerLevels(
   ) {
     throw new Error('moderated room levels must be safe integers');
   }
-  if (sendLevel <= memberLevel || stateLevel <= memberLevel || relayLevel < sendLevel) {
+  if (
+    sendLevel <= memberLevel ||
+    stateLevel <= memberLevel ||
+    relayLevel < sendLevel ||
+    relayLevel < stateLevel
+  ) {
     throw new Error(
       'moderated room levels must prevent members and permit the relay'
     );

@@ -234,5 +234,21 @@ describe('the session route ends a relay identity login an injected bridge minte
     expect(res.code).toBe(502);
     expect(String(errSpy.mock.calls[0]?.[1] ?? '')).not.toMatch(/[\r\n]/);
     errSpy.mockRestore();
+
+    // config: null with injected ensureSession still logs out a refused relay identity.
+    const errSpy2 = vi.spyOn(console, 'error').mockImplementation(() => {});
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+    const nullCfgHandler = createMatrixSessionHandler({
+      resolveWebId: () => webIds[0],
+      config: null as any,
+      ensureSession: async () => ({ ...relayIdentity, accessToken: 'tok-ra-leaked' }),
+    });
+    const resNull = response();
+    await nullCfgHandler({ body: {} } as any, resNull);
+    expect(resNull.code).toBe(502);
+    expect(resNull.body).toEqual({ error: 'matrix-session-refused' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    errSpy2.mockRestore();
   });
 });

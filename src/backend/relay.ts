@@ -338,7 +338,7 @@ function rewriteLevels<T>(
     for (let attempt = 1; ; attempt++) {
       const step: LevelPlan<T> = givingUp ? { write: theirs.content, error: givingUp } : plan(theirs, attempt > 1);
       if ('done' in step) return step.done;
-      const restoring = Boolean(givingUp) || 'error' in step;
+      const restoring = attempt > 1 || Boolean(givingUp) || 'error' in step;
       const write = await call('levels-write', 'PUT', path, hsTarget, undefined, step.write);
       const eventId = write.json?.event_id;
       if (!write.ok || typeof eventId !== 'string') {
@@ -892,7 +892,7 @@ async function send(
       });
     }
   }
-  if (path === 'bot-original') {
+  if (path === 'bot-original' || path === 'bot-room-full') {
     // Enforce ban, mute, lockRoom, and host membership before acting via the bot for older/fallback history.
     const membership = await membershipOf(ctx.hsTarget, ctx.roomId, ctx.ra);
     if (membership === 'ban') throw forbidden('banned from this room', 'membership');

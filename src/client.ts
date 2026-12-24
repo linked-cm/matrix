@@ -173,7 +173,7 @@ function snapshotRoom(
     try {
       return canonicalWebId(trimmed);
     } catch {
-      return trimmed.replace(/\/+$/, '');
+      return undefined;
     }
   };
   const normalizedMyWebId = normalizeWebIdKey(myWebId);
@@ -389,7 +389,9 @@ export async function createMatrixMessaging(
       key = webId.trim().replace(/\/+$/, '');
       if (!stopped && !webIdToMxid.has(key)) {
         webIdToMxid.set(key, '');
-        reproject();
+        queueMicrotask(() => {
+          if (!stopped) reproject();
+        });
       }
       return;
     }

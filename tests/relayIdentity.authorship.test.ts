@@ -232,4 +232,39 @@ describe('client with relayIdentityServer', () => {
     expect(t.messages(ROOM).map((m) => m.id)).toEqual(['$me_slash']);
     t.stop();
   });
+
+  it('malformed WebID stamps stay visible immediately without re-entrant recursion (control: valid ignored WebID stays hidden)', async () => {
+    const { mxidForWebId } = await import('../src/mxid.js');
+    const BOB_WEBID = 'https://id.example/bob';
+    const BOB_MXID = await mxidForWebId(BOB_WEBID, SERVER);
+    ignored = [BOB_MXID];
+    const events = [
+      raw('$bad', BOT, stamped('https://bad host', 'malformed')),
+      raw('$bob', BOT, stamped(BOB_WEBID, 'bob')),
+      ...Array.from({ length: 1500 }, (_, i) => raw(`$bad_${i}`, BOT, stamped(`https://bad host ${i}`, `m${i}`))),
+    ];
+    const client = sdk.createClient({ baseUrl: HS, userId: MALLORY, accessToken: 't', deviceId: 'D' });
+    const room = new sdk.Room(ROOM, client, MALLORY);
+    room.currentState.setStateEvents([
+      new sdk.MatrixEvent({ type: 'm.room.power_levels', state_key: '', sender: BOT, room_id: ROOM, event_id: '$pl', content: { users: { [BOT]: 100 }, events_default: 50, users_default: 0 } }),
+      new sdk.MatrixEvent({ type: 'org.example.room', state_key: '', sender: BOT, room_id: ROOM, event_id: '$m', content: { tier: 'personal' } }),
+    ]);
+    const mapper = client.getEventMapper();
+    await room.addLiveEvents(events.map((e) => mapper(e as never)), { addToState: false } as never);
+    vi.spyOn(sdk.MatrixClient.prototype, 'getRooms').mockReturnValue([room]);
+    vi.spyOn(sdk.MatrixClient.prototype, 'getIgnoredUsers').mockReturnValue(ignored);
+    const t = await createMatrixMessaging(
+      { webId: 'https://id.example/me', mxid: MALLORY, accessToken: 't', deviceId: 'D', homeserverUrl: HS },
+      { serverName: SERVER, botUserIds: [BOT], actorContentField: FIELD },
+      { relayIdentityServer: SERVER, hideIgnoredActors: true },
+    );
+    expect(() => t.mutate(() => {})).not.toThrow();
+    const ids = t.messages(ROOM).map((m) => m.id);
+    expect(ids).toContain('$bad');
+    expect(ids).toContain('$bad_1499');
+    expect(ids).not.toContain('$bob');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.messages(ROOM).map((m) => m.id)).not.toContain('$bob');
+    t.stop();
+  });
 });

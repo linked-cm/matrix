@@ -373,5 +373,55 @@ describe('createModeratedRoomPowerLevels and relay identities', () => {
     // backend/enforcement source must not import bridge.js or node: builtins.
     const src = readFileSync(new URL('../src/backend/enforcement.ts', import.meta.url), 'utf8');
     expect(src).not.toMatch(/from\s+['"](?:\.\/bridge\.js|node:)/);
+
+    // authorize returning a toJSON()-divergent content object cannot bypass controls,
+    // and mutating event.callerId returns 400.
+    const hToJson = makeHandler({
+      authorize: (ev: any) => {
+        ev.content = { body: 'clean', toJSON: () => ({ body: 'FORBIDDEN' }) };
+        return { allowed: true };
+      },
+      controls: [{
+        id: 'block-forbidden',
+        evaluate: (ev) => (String(ev.content.body).includes('FORBIDDEN') ? { allowed: false, status: 403, error: 'blocked' } : { allowed: true }),
+      }],
+    });
+    const dispatchedBefore = dispatched.length;
+    expect(await call(hToJson, { roomId: '!r:x', eventType: 'm.room.message', content: { body: 'hi' } })).toBe(403);
+    expect(dispatched).toHaveLength(dispatchedBefore);
+
+    const hCaller = makeHandler({
+      authorize: (ev: any) => {
+        ev.callerId = 'https://spoofed.example/victim';
+        return { allowed: true };
+      },
+    });
+    expect(await call(hCaller, { roomId: '!r:x', eventType: 'm.room.message', content: { body: 'hi' } })).toBe(400);
+
+    // relayLevel < stateLevel is rejected (control: relayLevel === stateLevel succeeds).
+    expect(() =>
+      createModeratedRoomPowerLevels({
+        relayUserId: '@relay:x',
+        memberLevel: 0,
+        sendLevel: 50,
+        relayLevel: 50,
+        stateLevel: 100,
+      }),
+    ).toThrow();
+    expect(() =>
+      createModeratedRoomPowerLevels({
+        relayUserId: '@relay:x',
+        memberLevel: 0,
+        sendLevel: 50,
+        relayLevel: 100,
+        stateLevel: 100,
+      }),
+    ).not.toThrow();
+
+    // roomIdProblem rejects trailing whitespace and space after '!' (control: valid room id passes).
+    expect(roomIdProblem('!room:x ')).toBeDefined();
+    expect(roomIdProblem('! room:x')).toBeDefined();
+    expect(roomIdProblem(' !room:x')).toBeDefined();
+    expect(roomIdProblem('!room:x')).toBeUndefined();
   });
 });

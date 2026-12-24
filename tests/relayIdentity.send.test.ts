@@ -1714,4 +1714,90 @@ describe('final review items', () => {
     expect(lr1.status).toBe('rejected');
     expect(lr2.status).toBe('fulfilled');
   });
+
+  it('propagates 413 on attempt > 1 replacing writes and enforces ban/mute/lock/mayJoin on cached bot-room-full retries', async () => {
+    // Attempt 1 lands over M1; Attempt 2 (replacing) returning 413 must NOT fall back to bot-room-full.
+    for (const mode of ['ready', 'full', 'write'] as const) {
+      resetRelayIdentityCachesForTests();
+      const s = setup();
+      let puts = 0;
+      const origLevels = structuredClone(s.room.levels);
+      const mallory = `@p_r_mallory${'a'.repeat(19)}:${SERVER}`;
+      s.hs.intercept(({ method, path, body }) => {
+        if (method === 'PUT' && path === `/rooms/${ROOM}/state/m.room.power_levels/`) {
+          puts += 1;
+          if (puts === 1) {
+            const m1 = structuredClone(origLevels) as Record<string, any>;
+            m1.users = { ...m1.users, [mallory]: 0 };
+            if (mode === 'ready') m1.users[RA] = 60;
+            if (mode === 'full') {
+              let i = 0;
+              while (new TextEncoder().encode(JSON.stringify(m1.users)).byteLength < 30_100) {
+                m1.users[`@p_r_g${String(i++).padStart(25, 'c')}:${SERVER}`] = 50;
+              }
+            }
+            s.room.levels = structuredClone(body as Record<string, unknown>);
+            s.hs.intercept((r2) => {
+              if (r2.method === 'GET' && r2.path.endsWith('/event/$pl_m1')) {
+                return s.hs.json(200, { event_id: '$pl_m1', sender: BOT, type: 'm.room.power_levels', state_key: '', content: body, unsigned: { prev_content: m1 } });
+              }
+            });
+            return s.hs.json(200, { event_id: '$pl_m1' });
+          }
+          return s.hs.json(413, { errcode: 'M_TOO_LARGE' });
+        }
+      });
+      await expect(sendAsRelayIdentity(post(ALICE, A, 'x', `rep-413-${mode}`), config, allow)).rejects.toMatchObject({
+        kind: 'refused',
+        status: 413,
+        step: 'levels-write',
+      });
+      expect(s.room.events).toHaveLength(0);
+    }
+
+    // Positive control: Attempt 1 returning 413 still falls back cleanly to bot-room-full.
+    resetRelayIdentityCachesForTests();
+    const sFirst = setup();
+    sFirst.hs.intercept(({ method, path }) => {
+      if (method === 'PUT' && path === `/rooms/${ROOM}/state/m.room.power_levels/`) {
+        return sFirst.hs.json(413, { errcode: 'M_TOO_LARGE' });
+      }
+    });
+    expect((await sendAsRelayIdentity(post(ALICE, A, 'ok', 'first-413'), config, allow)).via).toBe('bot-room-full');
+
+    // Cached bot-room-full retry enforces ban, mute, lock, and mayJoin (positive control: allowed retry succeeds).
+    resetRelayIdentityCachesForTests();
+    const crowded = Object.fromEntries(Array.from({ length: 560 }, (_, i) => [`@p_r_u${String(i).padStart(25, 'd')}:${SERVER}`, 50]));
+    const sRetry = setup({ users: crowded });
+    let failSend = true;
+    sRetry.hs.intercept(({ method, path }) => {
+      if (failSend && method === 'PUT' && path.includes('/send/')) return sRetry.hs.json(500, { errcode: 'M_UNKNOWN' });
+    });
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'retry-me', 'brf-1'), config, allow)).rejects.toMatchObject({
+      kind: 'refused',
+      step: 'send',
+    });
+    failSend = false;
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'retry-me', 'brf-1'), config, { mayJoin: () => false })).rejects.toMatchObject({
+      kind: 'forbidden',
+    });
+    sRetry.room.members.set(RA, 'ban');
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'retry-me', 'brf-1'), config, allow)).rejects.toMatchObject({
+      kind: 'forbidden',
+    });
+    sRetry.room.members.set(RA, 'leave');
+    sRetry.room.levels.users[RA] = -1;
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'retry-me', 'brf-1'), config, allow)).rejects.toMatchObject({
+      kind: 'forbidden',
+    });
+    delete sRetry.room.levels.users[RA];
+    sRetry.room.levels.events_default = 100;
+    await expect(sendAsRelayIdentity(post(ALICE, A, 'retry-me', 'brf-1'), config, allow)).rejects.toMatchObject({
+      kind: 'forbidden',
+    });
+    expect(sRetry.room.events).toHaveLength(0);
+    sRetry.room.levels.events_default = 50;
+    expect((await sendAsRelayIdentity(post(ALICE, A, 'retry-me', 'brf-1'), config, allow)).via).toBe('bot-room-full');
+    expect(sRetry.room.events).toHaveLength(1);
+  });
 });

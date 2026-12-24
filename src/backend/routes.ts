@@ -301,7 +301,7 @@ export function createMatrixSessionHandler(
         isRelayIdentityLocalpart(localpartOfMxid(identity.mxid.trim().toLowerCase()))
       ) {
         const rawTimeout =
-          options.config !== undefined ? options.config.homeserverTimeoutMs : options.homeserverTimeoutMs;
+          options.config ? options.config.homeserverTimeoutMs : options.homeserverTimeoutMs;
         const ended =
           typeof identity.accessToken === 'string' &&
           identity.accessToken.trim().length > 0 &&
