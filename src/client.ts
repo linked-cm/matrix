@@ -89,11 +89,14 @@ export interface MatrixMessagingOptions {
   /** Trust the author stamp from this server's relay identities, as from `botUserIds`. */
   relayIdentityServer?: string;
   /**
-   * Turn off matrix-js-sdk's voice and video call support, for apps without
-   * calls. Passes `disableVoip: true` to `createClient`, so the SDK never polls
-   * `/voip/turnServer` (a homeserver without TURN answers 404, and the SDK
-   * logs "Failed to get TURN URIs" and retries every 10 minutes) and never
-   * listens for call events. Off by default: call support stays as the SDK
+   * Turn off matrix-js-sdk's legacy voice and video call support, for apps
+   * without calls. Passes `disableVoip: true` to `createClient`. That stops the
+   * TURN polling of `/voip/turnServer` (a homeserver without TURN answers 404,
+   * and the SDK logs "Failed to get TURN URIs" and retries every 10 minutes)
+   * and the legacy WebRTC call handling (the SDK's 1:1 and group call event
+   * handlers). It does not
+   * change MatrixRTC, whose session manager the SDK starts either way. Only
+   * `true` turns calls off; off by default, so call support stays as the SDK
    * decides.
    */
   disableVoip?: boolean;

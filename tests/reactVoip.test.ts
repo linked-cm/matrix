@@ -51,11 +51,15 @@ describe('useMatrixTransport disableVoip', () => {
     expect(options.disableVoip).toBe(true);
   });
 
-  it('control: left out (or false), the options carry no disableVoip key', async () => {
+  it('control: left out, or any value but true, the options carry no disableVoip key', async () => {
     const left = await connectOnce({}, 'https://id.example/b');
     expect(Object.keys(left)).not.toContain('disableVoip');
-    const off = await connectOnce({ disableVoip: false }, 'https://id.example/c');
-    expect(Object.keys(off)).not.toContain('disableVoip');
-    expect(Object.keys(off).sort()).toEqual(Object.keys(left).sort());
+    // A truthy check instead of `=== true` would pass "true", "false" and 1 on.
+    const values: unknown[] = [false, undefined, null, 'true', 'false', 1, 0];
+    for (const [i, value] of values.entries()) {
+      const off = await connectOnce({ disableVoip: value }, `https://id.example/c${i}`);
+      expect(Object.keys(off), String(value)).not.toContain('disableVoip');
+      expect(Object.keys(off).sort(), String(value)).toEqual(Object.keys(left).sort());
+    }
   });
 });

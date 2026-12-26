@@ -98,9 +98,14 @@ const transport = await createMatrixMessaging(session, chat, {
 useMatrixTransport({ getViewer, namespace: chat, disableVoip: true });
 ```
 
-The client is then created with the SDK's own `disableVoip: true`, so it never
-asks for TURN servers or listens for call events. Leave it out to keep call
-support as before.
+The client is then created with the SDK's own `disableVoip: true`. That stops
+two things: the TURN polling, and the SDK's legacy WebRTC call handling (its
+1:1 and group call event handlers; `supportsVoip()` returns false). It does not change
+MatrixRTC: the SDK's MatrixRTC session manager starts after the first sync
+either way. Only `true` turns calls off; leave it out to keep call support as
+before. In `useMatrixTransport` the option is read when the transport
+connects, like the hook's other options, so a change takes effect on the next
+connect.
 
 ## Identity
 

@@ -47,7 +47,11 @@ export interface MatrixTransportOptions {
   hideIgnoredActors?: boolean;
   /** Trust the author stamp on events from this server's relay identities (`MatrixMessagingOptions.relayIdentityServer`). */
   relayIdentityServer?: string;
-  /** Turn off the SDK's voice and video call support (`MatrixMessagingOptions.disableVoip`). */
+  /**
+   * Turn off the SDK's legacy call support and TURN polling
+   * (`MatrixMessagingOptions.disableVoip`). Read when the transport connects,
+   * like the other options here, so a change takes effect on the next connect.
+   */
   disableVoip?: boolean;
   /** Expose the seam (never credentials) on `window[debugHandle]` for devtools. */
   debugHandle?: string;
