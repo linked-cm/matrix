@@ -1,5 +1,11 @@
 # @linked.cm/matrix
 
+## 3.4.0
+
+### Minor Changes
+
+- [#29](https://github.com/linked-cm/matrix/pull/29) [`88945df`](https://github.com/linked-cm/matrix/commit/88945dfe0c0b22da25d7c510cfad454c2970c803) Thanks [@carlenmy](https://github.com/carlenmy)! - Add an opt-in `disableVoip` option to `createMatrixMessaging` and `useMatrixTransport` for apps without voice or video calls. It passes matrix-js-sdk's `disableVoip: true` to `createClient`, so the client never polls `/voip/turnServer` (a homeserver without TURN answers 404 and the SDK logs "Failed to get TURN URIs" every 10 minutes). Left out, the client is created exactly as before.
+
 ## 3.3.1
 
 ### Patch Changes
