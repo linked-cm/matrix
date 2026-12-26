@@ -47,6 +47,12 @@ export interface MatrixTransportOptions {
   hideIgnoredActors?: boolean;
   /** Trust the author stamp on events from this server's relay identities (`MatrixMessagingOptions.relayIdentityServer`). */
   relayIdentityServer?: string;
+  /**
+   * Turn off the SDK's legacy call support and TURN polling
+   * (`MatrixMessagingOptions.disableVoip`). Read when the transport connects,
+   * like the other options here, so a change takes effect on the next connect.
+   */
+  disableVoip?: boolean;
   /** Expose the seam (never credentials) on `window[debugHandle]` for devtools. */
   debugHandle?: string;
 }
@@ -95,6 +101,7 @@ async function connect(): Promise<void> {
   const requireEnforcement = options.requireEnforcement;
   const hideIgnoredActors = options.hideIgnoredActors;
   const relayIdentityServer = options.relayIdentityServer;
+  const disableVoip = options.disableVoip;
   const generation = ++connectGeneration;
   openedFor = webId;
   state = 'connecting';
@@ -113,6 +120,7 @@ async function connect(): Promise<void> {
       enforcementCredentials: credentials,
       hideIgnoredActors,
       ...(relayIdentityServer === undefined ? {} : { relayIdentityServer }),
+      ...(disableVoip === true ? { disableVoip } : {}),
     });
     if (generation !== connectGeneration) {
       transport.stop();

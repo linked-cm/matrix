@@ -82,6 +82,31 @@ const { transport, state } = useMatrixTransport({
 `getViewer()` may still return `{ webId, name }` so the hook knows whether
 someone is signed in and when that person changes. Only `name` is sent.
 
+### Apps without calls
+
+matrix-js-sdk turns on voice and video call support by default. It then polls
+`/_matrix/client/v3/voip/turnServer` from start-up and every 10 minutes after.
+A homeserver with no TURN server answers 404, and the SDK logs
+"Failed to get TURN URIs" each time. An app with no calls can turn call support
+off:
+
+```ts
+const transport = await createMatrixMessaging(session, chat, {
+  disableVoip: true,
+});
+// or, in React:
+useMatrixTransport({ getViewer, namespace: chat, disableVoip: true });
+```
+
+The client is then created with the SDK's own `disableVoip: true`. That stops
+two things: the TURN polling, and the SDK's legacy WebRTC call handling (its
+1:1 and group call event handlers; `supportsVoip()` returns false). It does not change
+MatrixRTC: the SDK's MatrixRTC session manager starts after the first sync
+either way. Only `true` turns calls off; leave it out to keep call support as
+before. In `useMatrixTransport` the option is read when the transport
+connects, like the hook's other options, so a change takes effect on the next
+connect.
+
 ## Identity
 
 The Matrix localpart is a stable, opaque, non-PII derivation of the canonical
