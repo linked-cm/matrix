@@ -88,6 +88,15 @@ export interface MatrixMessagingOptions {
   hideIgnoredActors?: boolean;
   /** Trust the author stamp from this server's relay identities, as from `botUserIds`. */
   relayIdentityServer?: string;
+  /**
+   * Turn off matrix-js-sdk's voice and video call support, for apps without
+   * calls. Passes `disableVoip: true` to `createClient`, so the SDK never polls
+   * `/voip/turnServer` (a homeserver without TURN answers 404, and the SDK
+   * logs "Failed to get TURN URIs" and retries every 10 minutes) and never
+   * listens for call events. Off by default: call support stays as the SDK
+   * decides.
+   */
+  disableVoip?: boolean;
 }
 
 export interface FetchMatrixSessionOptions {
@@ -357,6 +366,7 @@ export async function createMatrixMessaging(
     accessToken: session.accessToken,
     userId: session.mxid,
     deviceId: session.deviceId,
+    ...(options.disableVoip === true ? { disableVoip: true } : {}),
   });
   let cryptoReady = false;
   try {
