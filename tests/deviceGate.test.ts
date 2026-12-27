@@ -13,6 +13,9 @@ function setup(opts: {
   read?: (users: string[]) => Promise<Map<string, Map<string, unknown>>>;
   failed?: string[];
   known?: Map<string, Map<string, unknown>>;
+  /** People the SDK's answer listed under `failures`. */
+  sdkUnreachable?: Set<string>;
+  onDevicesNotRefreshed?: (info: { threadId: string; userIds: string[] }) => void;
 }) {
   const crypto = {
     markAllTrackedUsersAsDirty: vi.fn(async () => {}),
@@ -24,11 +27,22 @@ function setup(opts: {
   const gate = createDeviceGate({
     client,
     mxid: '@me:x',
-    options: { timeoutMs: 400 },
+    options: { timeoutMs: 400, onDevicesNotRefreshed: opts.onDevicesNotRefreshed },
     isEncrypted: () => true,
     changed: () => {},
-    listDevices: async () => ({ devices: { '@a:x': { A1: {} }, '@b:x': { B1: {} } }, failed: opts.failed ?? [] }),
-    queries: { fetchFn: fetch, mark: () => 7, answeredSince: (user: string, since: number) => since === 7 && opts.answered.has(user) },
+    // The homeserver lists no devices for a member whose server it couldn't reach.
+    listDevices: async () => {
+      const failed = opts.failed ?? [];
+      const devices: Record<string, Record<string, unknown>> = { '@a:x': { A1: {} }, '@b:x': { B1: {} } };
+      for (const user of failed) delete devices[user];
+      return { devices, failed };
+    },
+    queries: {
+      fetchFn: fetch,
+      mark: () => 7,
+      answeredSince: (user: string, since: number) => since === 7 && opts.answered.has(user),
+      unreachable: (user: string) => opts.sdkUnreachable?.has(user) ?? false,
+    },
   });
   return { gate, crypto };
 }
@@ -43,24 +57,51 @@ describe('createDeviceGate', () => {
     both.gate.stop();
   });
 
-  it("a member whose server the homeserver couldn't reach is settled only by an SDK answer for them", async () => {
-    const everyone = new Map<string, Map<string, unknown>>([
-      ['@a:x', new Map([['A1', {}]])],
-      ['@b:x', new Map([['B1', {}]])],
-    ]);
-    // All listed devices known, but b's server unreachable: no answer for b, refused at the timeout.
-    const waiting = setup({ answered: new Set(), failed: ['@b:x'], known: everyone });
-    await expect(waiting.gate.wait('!r:x')).rejects.toBeInstanceOf(DevicesNotSecured);
-    expect(waiting.crypto.markAllTrackedUsersAsDirty).toHaveBeenCalled();
-    waiting.gate.stop();
-    const answered = setup({ answered: new Set(['@b:x']), failed: ['@b:x'], known: everyone });
-    await expect(answered.gate.wait('!r:x')).resolves.toBeUndefined();
-    answered.gate.stop();
-    // Control: nobody unreachable and every device known: no refresh at all.
-    const settled = setup({ answered: new Set(), known: everyone });
+  it("a member whose server the homeserver couldn't reach never holds the send: their known devices are used", async () => {
+    const aKnown = new Map<string, Map<string, unknown>>([['@a:x', new Map([['A1', {}]])]]);
+    const reports: Array<{ threadId: string; userIds: string[] }> = [];
+    // a's devices known, b's server unreachable and no SDK answer for b at all: goes at once, no refresh.
+    const down = setup({ answered: new Set(), failed: ['@b:x'], known: aKnown, onDevicesNotRefreshed: (r) => reports.push(r) });
+    await expect(down.gate.wait('!r:x')).resolves.toBeUndefined();
+    expect(down.crypto.markAllTrackedUsersAsDirty).not.toHaveBeenCalled();
+    expect(reports).toEqual([{ threadId: '!r:x', userIds: ['@b:x'] }]);
+    down.gate.stop();
+    // Control: nobody unreachable and every device known: no refresh, nothing reported.
+    reports.length = 0;
+    const everyone = new Map([...aKnown, ['@b:x', new Map([['B1', {}]])]]);
+    const settled = setup({ answered: new Set(), known: everyone, onDevicesNotRefreshed: (r) => reports.push(r) });
     await expect(settled.gate.wait('!r:x')).resolves.toBeUndefined();
     expect(settled.crypto.markAllTrackedUsersAsDirty).not.toHaveBeenCalled();
+    expect(reports).toEqual([]);
     settled.gate.stop();
+  });
+
+  it("a missing device whose owner's server the SDK's own answer lists under failures: settled by that answer, and reported", async () => {
+    const reports: Array<{ threadId: string; userIds: string[] }> = [];
+    const { gate, crypto } = setup({
+      answered: new Set(['@a:x', '@b:x']),
+      sdkUnreachable: new Set(['@b:x']),
+      onDevicesNotRefreshed: (r) => reports.push(r),
+    });
+    await expect(gate.wait('!r:x')).resolves.toBeUndefined();
+    expect(crypto.markAllTrackedUsersAsDirty).toHaveBeenCalled();
+    expect(reports).toEqual([{ threadId: '!r:x', userIds: ['@b:x'] }]);
+    gate.stop();
+  });
+
+  it('a throwing onDevicesNotRefreshed never holds the send', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { gate } = setup({
+      answered: new Set(),
+      failed: ['@b:x'],
+      known: new Map([['@a:x', new Map([['A1', {}]])]]),
+      onDevicesNotRefreshed: () => {
+        throw new Error('app bug');
+      },
+    });
+    await expect(gate.wait('!r:x')).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalled();
+    gate.stop();
   });
 
   it("after the SDK's answer, reads the devices again (so the SDK has stored it) before letting the send go", async () => {
@@ -135,10 +176,11 @@ describe('createKeyQueryWatch', () => {
     expect(await response!.text()).toBe(text);
   });
 
-  it("a person whose server is under failures, or an answer that isn't JSON, doesn't count", async () => {
+  it("a person whose server is under failures counts as answered, noted as unreachable; an answer that isn't JSON doesn't count", async () => {
     const answers = [
       new Response(JSON.stringify({ device_keys: { '@a:x': {} }, failures: { 'remote.example': {} } }), { status: 200 }),
       new Response('not json', { status: 200 }),
+      new Response(JSON.stringify({ device_keys: { '@far:remote.example': {} }, failures: {} }), { status: 200 }),
     ];
     vi.stubGlobal('fetch', vi.fn(async () => answers.shift()!));
     const watch = createKeyQueryWatch();
@@ -148,9 +190,14 @@ describe('createKeyQueryWatch', () => {
       body: JSON.stringify({ device_keys: { '@a:x': [], '@far:remote.example': [] } }),
     });
     expect(watch.answeredSince('@a:x', since)).toBe(true);
-    expect(watch.answeredSince('@far:remote.example', since)).toBe(false);
+    expect(watch.unreachable('@a:x')).toBe(false);
+    expect(watch.answeredSince('@far:remote.example', since)).toBe(true);
+    expect(watch.unreachable('@far:remote.example')).toBe(true);
     await watch.fetchFn('http://hs/_matrix/client/v3/keys/query', { method: 'POST', body: JSON.stringify({ device_keys: { '@b:x': [] } }) });
     expect(watch.answeredSince('@b:x', since)).toBe(false);
+    // A later answer that reaches them clears it.
+    await watch.fetchFn('http://hs/_matrix/client/v3/keys/query', { method: 'POST', body: JSON.stringify({ device_keys: { '@far:remote.example': [] } }) });
+    expect(watch.unreachable('@far:remote.example')).toBe(false);
   });
 
   it("a failed answer, another method or another path doesn't count, and is passed through unchanged", async () => {

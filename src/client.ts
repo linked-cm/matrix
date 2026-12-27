@@ -61,6 +61,7 @@ import {
 
 export type {
   MatrixDeviceRefreshOptions,
+  MatrixDevicesNotRefreshed,
   MatrixSecuringState,
   MatrixSendRefusal,
 } from './deviceRefresh.js';
@@ -318,8 +319,8 @@ export interface MatrixMessagingOptions {
   encryptedMedia?: MatrixEncryptedMediaOptions;
   /**
    * Make sure every current device of an encrypted room's members gets the
-   * room key. `true`, or an object with `timeoutMs`, `onPending` and
-   * `onSendRefused`. Off by default: sends are encrypted for the devices the
+   * room key. `true`, or an object with `timeoutMs`, `onPending`,
+   * `onSendRefused` and `onDevicesNotRefreshed`. Off by default: sends are encrypted for the devices the
    * SDK already knows, as before.
    *
    * Some homeservers (Continuwuity, at least 26.7.1 to 26.11.1) don't tell a
@@ -330,11 +331,14 @@ export interface MatrixMessagingOptions {
    * first after any join or invite in it, waits until the SDK knows every
    * device the homeserver lists for the room's members (refreshing them with
    * `CryptoApi.markAllTrackedUsersAsDirty` when one is missing). Sends in a
-   * room already checked don't wait.
+   * room already checked don't wait. A member whose server can't be reached
+   * over federation is never waited for: their known devices are used, and
+   * `onDevicesNotRefreshed` is told.
    *
    * While sends wait, `onPending({ threadId, pending: true })` is called, so
    * the app can show "securing chat…"; nothing is shown as sent. After
-   * `timeoutMs` (default 15 s) nothing is sent: `onSendRefused` gets code
+   * `timeoutMs` (default 15 s; it covers a slow or hung answer from the
+   * person's own homeserver) nothing is sent: `onSendRefused` gets code
    * `unavailable`, a reason and `retry()` (photos go through
    * `encryptedMedia.onSendRefused`). Never sends unencrypted. Rooms that
    * aren't encrypted are unchanged.

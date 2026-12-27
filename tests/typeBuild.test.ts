@@ -56,6 +56,7 @@ import {
   type MatrixMediaRefusal,
   type MatrixMessagingOptions,
   type MatrixDeviceRefreshOptions,
+  type MatrixDevicesNotRefreshed,
   type MatrixSecuringState,
   type MatrixSendRefusal,
 } from '@linked.cm/matrix/client';
@@ -87,6 +88,7 @@ const refresh: MatrixDeviceRefreshOptions = {
   timeoutMs: 5000,
   onPending: (state: MatrixSecuringState) => void (state.pending ? state.threadId : null),
   onSendRefused: (refusal: MatrixSendRefusal) => (refusal.code === 'unavailable' ? refusal.retry() : void refusal.reason),
+  onDevicesNotRefreshed: (info: MatrixDevicesNotRefreshed) => void info.userIds.concat(info.threadId),
 };
 const refreshing: MatrixMessagingOptions = { refreshDevicesBeforeSend: refresh };
 const refreshingToo: MatrixMessagingOptions = { refreshDevicesBeforeSend: true };

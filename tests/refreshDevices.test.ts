@@ -142,6 +142,8 @@ async function rejoin(opts: {
   directEncrypted?: boolean;
   /** The reader's homeserver, when not the sender's (federation). */
   readerServer?: string;
+  /** A third member, on this homeserver, who stays in the room throughout and reads on one device. */
+  thirdServer?: string;
 }) {
   hs = e2eeHomeserver({ deviceLists: opts.mode });
   vi.stubGlobal('fetch', hs.fetch);
@@ -149,13 +151,18 @@ async function rejoin(opts: {
   const SARAH = hs.register('sarah', opts.readerServer && opts.senderIs === 'ana' ? opts.readerServer : undefined);
   const room = hs.createRoom(ANA, [{ type: NS.roomMarkerType, content: { tier: 'personal' } }]);
   hs.join(room, SARAH);
+  const CAROL = opts.thirdServer ? hs.register('carol', opts.thirdServer) : undefined;
+  if (CAROL) hs.join(room, CAROL);
   const [S, R] = opts.senderIs === 'ana' ? [ANA, SARAH] : [SARAH, ANA];
   const senderSession = hs.login(S);
   const transport = await sender(senderSession, opts.options, opts.directEncrypted);
   let read = await reader(hs.login(R));
+  const third = CAROL ? await reader(hs.login(CAROL)) : undefined;
   await until('both in', () => membership(read, room, S) === 'join');
+  if (third) await until('the third in', () => membership(third, room, S) === 'join');
   transport.send(room, 'steady');
   expect(await readBy(read, room, 'steady')).toBe('steady');
+  if (third) expect(await readBy(third, room, 'steady')).toBe('steady');
 
   hs.leave(room, ANA);
   hs.leave(room, SARAH);
@@ -169,7 +176,7 @@ async function rejoin(opts: {
   const joined = hs.position();
   await until('the sender synced both joins', () => hs.deliveredTo(senderSession.accessToken) >= joined);
   await new Promise((r) => setTimeout(r, 50)); // the SDK processes that sync
-  return { transport, read, room, senderSession, S, R };
+  return { transport, read, third, room, senderSession, S, R };
 }
 
 const ORDERS = [
@@ -333,6 +340,32 @@ describe('refreshDevicesBeforeSend: devices the SDK rejects never hold a room up
     expect(plaintextSends()).toEqual([]);
   }, 60_000);
 
+  it('an answer whose body never comes: refused at the timeout with nothing sent; once the connection drops, the retry sends', async () => {
+    const refusals: MatrixSendRefusal[] = [];
+    const { transport, read, room } = await rejoin({
+      mode: 'last-joiner',
+      senderIs: 'ana',
+      first: 'ana',
+      options: { refreshDevicesBeforeSend: { timeoutMs: 4_000, onSendRefused: (r) => refusals.push(r) } },
+    });
+    hs.hangSdkQueryBodies();
+    const before = sends().length;
+    transport.send(room, 'first after');
+    await until('the refusal', () => refusals.length === 1, 8_000);
+    expect(refusals[0]).toMatchObject({ threadId: room, code: 'unavailable', reason: DEVICES_NOT_SECURED });
+    expect(hs.hungBodies()).toBeGreaterThan(0);
+    expect(sends().length).toBe(before);
+    hs.dropHungBodies();
+    const t0 = Date.now();
+    let retried = 0;
+    while (sends().length === before && Date.now() - t0 < 30_000) {
+      if (refusals.length > retried) refusals[retried++]!.retry();
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(await readBy(read, room, 'first after')).toBe('first after');
+    expect(plaintextSends()).toEqual([]);
+  }, 60_000);
+
   it('control: with a slow answer, a bad-signature device still never holds the room up', async () => {
     const refusals: MatrixSendRefusal[] = [];
     const { transport, read, room, senderSession, R } = await rejoin({
@@ -350,31 +383,42 @@ describe('refreshDevicesBeforeSend: devices the SDK rejects never hold a room up
     expect(toDevice('BAD')).toBe(0);
   }, 60_000);
 
-  it("a member's server unreachable over federation: nothing is sent to a stale device list; refused at the timeout, and the retry sends once it's back", async () => {
+  it("a member's server unreachable over federation never holds the room: sent at once, readable on every reachable device and on their known device", async () => {
     const refusals: MatrixSendRefusal[] = [];
-    const { transport, read, room } = await rejoin({
+    const notRefreshed: Array<{ threadId: string; userIds: string[] }> = [];
+    const pending: Array<{ pending: boolean; at: number }> = [];
+    const { transport, read, third, room } = await rejoin({
       mode: 'last-joiner',
       senderIs: 'ana',
       first: 'ana',
-      readerServer: 'remote.example',
-      options: { refreshDevicesBeforeSend: { timeoutMs: 2_000, onSendRefused: (r) => refusals.push(r) } },
+      thirdServer: 'remote.example',
+      options: {
+        refreshDevicesBeforeSend: {
+          onSendRefused: (r) => refusals.push(r),
+          onDevicesNotRefreshed: (info) => notRefreshed.push(info),
+          onPending: ({ pending: p }) => pending.push({ pending: p, at: performance.now() }),
+        },
+      },
     });
-    hs.setUnreachable(['remote.example']);
-    const before = sends().length;
+    hs.setUnreachable(['remote.example']); // and it stays down
+    pending.length = 0;
+    notRefreshed.length = 0;
+    const started = performance.now();
     transport.send(room, 'first after');
-    await until('the refusal', () => refusals.length === 1, 6_000);
-    expect(refusals[0]).toMatchObject({ code: 'unavailable', reason: DEVICES_NOT_SECURED });
-    expect(sends().length).toBe(before);
-    hs.setUnreachable([]);
-    // The SDK waits a while (about 15 s) before asking a server that failed again, so a person may
-    // retry more than once; every refusal carries its retry, and none sends to the stale list.
-    const t0 = Date.now();
-    let retried = 0;
-    while (sends().length === before && Date.now() - t0 < 50_000) {
-      if (refusals.length > retried) refusals[retried++]!.retry();
-      await new Promise((r) => setTimeout(r, 100));
-    }
+    // The reader's new device (on the sender's homeserver) still got the refresh it needed.
     expect(await readBy(read, room, 'first after')).toBe('first after');
+    // The unreachable member's device the SDK already knew gets it too, as without the option.
+    expect(await readBy(third!, room, 'first after')).toBe('first after');
+    expect(refusals).toEqual([]);
+    expect(pending.map((p) => p.pending)).toEqual([true, false]);
+    expect(pending[1]!.at - started).toBeLessThan(10_000); // well inside the 15 s default
+    expect(notRefreshed).toEqual([{ threadId: room, userIds: ['@carol:remote.example'] }]);
+    // The next send after another join goes too, and so on: the room is never held.
+    hs.join(room, hs.register('dan'));
+    transport.send(room, 'after a join');
+    expect(await readBy(read, room, 'after a join')).toBe('after a join');
+    expect(refusals).toEqual([]);
+    expect(plaintextSends()).toEqual([]);
   }, 90_000);
 
   it('control: without the option, the bad device changes nothing (as 3.6.0)', async () => {

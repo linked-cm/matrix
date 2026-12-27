@@ -237,6 +237,7 @@ const transport = await createMatrixMessaging(session, chat, {
   refreshDevicesBeforeSend: {
     onPending: ({ threadId, pending }) => setSecuring(threadId, pending), // "Securing chat…"
     onSendRefused: ({ threadId, reason, retry }) => showComposerError(threadId, reason, retry),
+    onDevicesNotRefreshed: ({ threadId, userIds }) => noteUnreachable(threadId, userIds), // optional
     timeoutMs: 15_000, // the default
   },
 });
@@ -261,11 +262,13 @@ const transport = await createMatrixMessaging(session, chat, {
   SDK's `/keys/query` requests covered. That happens only with this option.
   An SDK answer counts only once its whole body has arrived, and the devices
   are then read through the SDK, which waits for it to store them.
-- A member whose homeserver can't be reached (listed under `failures`) is
-  never skipped. The send waits for an SDK answer for them, and is refused
-  at the timeout if none comes. After a failure the SDK waits a while (about
-  15 s) before asking that server again, so a retry soon after can be refused
-  too. Nothing is sent to a stale device list.
+- A member whose homeserver can't be reached over federation (listed under
+  `failures`) never holds the room up. Nothing about them is waited for. The
+  message goes to everyone, and to the devices the SDK already knows for that
+  member, as it would without the option. This holds whether the
+  transport's own query or the SDK's refreshed answer lists the failure. Each
+  such check calls `onDevicesNotRefreshed({ threadId, userIds })`, for
+  information only.
 - Sends into a room already checked don't wait. Sends made while a room is
   checked wait too, and go out in order.
 - While sends wait, `onPending({ threadId, pending: true })` is called, then
@@ -273,7 +276,10 @@ const transport = await createMatrixMessaging(session, chat, {
   before then: the SDK's own pending echo starts only when the message is
   encrypted.
 - If the devices aren't confirmed within `timeoutMs` (at most 2^31 − 1 ms;
-  larger values are clamped), nothing is sent.
+  larger values are clamped), nothing is sent. The timeout covers only a
+  slow or hung answer from the person's own homeserver: its answer counts
+  only once its whole body has arrived. A member's unreachable server never
+  uses it up.
   `onSendRefused` gets `{ threadId, code: 'unavailable', reason, retry }`,
   once per refused send, and `retry()` checks again and sends. Photos sent
   with `encryptedMedia` are refused through `encryptedMedia.onSendRefused`,

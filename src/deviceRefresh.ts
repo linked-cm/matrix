@@ -19,9 +19,11 @@
  * query (`CryptoApi.prepareToEncrypt`), and waits until the SDK knows them,
  * or until the SDK's own query for those people has come back: a device still
  * missing then is one the SDK rejected (a bad self-signature, or a device a
- * hostile homeserver made up), and the send goes ahead without it. The gate
- * never adds or trusts a device: it only waits. Sends in a room that is
- * already checked go straight through.
+ * hostile homeserver made up), and the send goes ahead without it. A member
+ * whose server can't be reached over federation (`failures`) is never waited
+ * for: the message goes to the devices the SDK already knows for them, as it
+ * would without the gate. The gate never adds or trusts a device: it only
+ * waits. Sends in a room that is already checked go straight through.
  */
 
 /** Whether sends into a room are waiting while its devices are checked. */
@@ -41,8 +43,19 @@ export interface MatrixSendRefusal {
   retry: () => void;
 }
 
+/** Members whose devices couldn't be refreshed because their server couldn't be reached. */
+export interface MatrixDevicesNotRefreshed {
+  threadId: string;
+  /** Their user ids. The message went to the devices already known for them. */
+  userIds: string[];
+}
+
 export interface MatrixDeviceRefreshOptions {
-  /** How long a send may wait for the room's devices, in milliseconds. Default 15 000. */
+  /**
+   * How long a send may wait for the room's devices, in milliseconds. Default
+   * 15 000. It covers only a slow or hung answer from the person's own
+   * homeserver: a member's unreachable server never makes a send wait.
+   */
   timeoutMs?: number;
   /** Called when sends into a room start waiting (`pending: true`) and when they stop. */
   onPending?: (state: MatrixSecuringState) => void;
@@ -52,6 +65,12 @@ export interface MatrixDeviceRefreshOptions {
    * instead, with code `unavailable` and a retry.
    */
   onSendRefused?: (refusal: MatrixSendRefusal) => void;
+  /**
+   * Called, for information only, when a check found members whose server
+   * couldn't be reached (`failures` in `/keys/query`). The send isn't held:
+   * it goes to the devices already known for them.
+   */
+  onDevicesNotRefreshed?: (info: MatrixDevicesNotRefreshed) => void;
 }
 
 export const DEFAULT_DEVICE_REFRESH_TIMEOUT_MS = 15_000;
@@ -76,7 +95,7 @@ export function deviceRefreshOptions(value: unknown): MatrixDeviceRefreshOptions
   if (value === true) return {};
   if (!value || typeof value !== 'object') return undefined;
   const options = value as MatrixDeviceRefreshOptions;
-  for (const hook of ['onPending', 'onSendRefused'] as const) {
+  for (const hook of ['onPending', 'onSendRefused', 'onDevicesNotRefreshed'] as const) {
     if (options[hook] !== undefined && typeof options[hook] !== 'function') {
       throw new TypeError(`refreshDevicesBeforeSend.${hook} must be a function`);
     }
@@ -106,14 +125,17 @@ function failedServers(text: string): Set<string> | undefined {
  * query for a person has come back. Only the SDK's requests pass through it.
  *
  * An answer counts only once its whole body has arrived (it is read here and
- * handed on unchanged), and never for a person whose server the answer lists
- * under `failures`. The gate then reads the devices through the SDK, which
- * waits for the SDK to store that answer.
+ * handed on unchanged). It counts for a person whose server it lists under
+ * `failures` too, noted as such: the SDK then keeps the devices it knew. The
+ * gate then reads the devices through the SDK, which waits for the SDK to
+ * store that answer.
  */
 export function createKeyQueryWatch() {
   let started = 0;
   /** Per user, the sequence number of the latest SDK query covering them that came back. */
   const answered = new Map<string, number>();
+  /** Per user, whether that latest answer listed their server under `failures`. */
+  const unreachable = new Map<string, boolean>();
   const fetchFn = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = input instanceof Request ? input.url : String(input);
     // Only the POST carries a body naming people; anything else names nobody.
@@ -131,7 +153,9 @@ export function createKeyQueryWatch() {
     const failed = failedServers(text);
     if (failed) {
       for (const user of users) {
-        if (!failed.has(serverOf(user))) answered.set(user, Math.max(answered.get(user) ?? 0, sequence));
+        if (sequence < (answered.get(user) ?? 0)) continue;
+        answered.set(user, sequence);
+        unreachable.set(user, failed.has(serverOf(user)));
       }
     }
     return new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers });
@@ -142,6 +166,8 @@ export function createKeyQueryWatch() {
     mark: () => started,
     /** True once an SDK query for `userId` that started after `since` has come back. */
     answeredSince: (userId: string, since: number) => (answered.get(userId) ?? 0) > since,
+    /** True when that latest answer for `userId` listed their server under `failures`. */
+    unreachable: (userId: string) => unreachable.get(userId) === true,
   };
 }
 
@@ -209,18 +235,28 @@ export function createDeviceGate(deps: {
 
   /**
    * The members not yet settled: a device the homeserver lists that the SDK's
-   * crypto doesn't know, or a server the homeserver couldn't reach (so their
-   * devices are unknown, and only an SDK answer for them settles it).
+   * crypto doesn't know. A member whose server couldn't be reached has no
+   * listed devices, so nothing to wait for: their known devices are used.
    */
-  async function unsettled(crypto: any, members: string[], listed: Record<string, Record<string, unknown>>, failed: Set<string>) {
+  async function unsettled(crypto: any, members: string[], listed: Record<string, Record<string, unknown>>) {
     const known: Map<string, Map<string, unknown>> = await crypto.getUserDeviceInfo(members);
-    return members.filter(
-      (userId) => failed.has(userId) || Object.keys(listed[userId] ?? {}).some((deviceId) => !known.get(userId)?.has(deviceId))
-    );
+    return members.filter((userId) => Object.keys(listed[userId] ?? {}).some((deviceId) => !known.get(userId)?.has(deviceId)));
   }
 
-  /** One check of the room's devices, refreshing the SDK's when one is missing. */
-  async function checkOnce(roomId: string, deadline: number): Promise<void> {
+  const notRefreshed = (roomId: string, userIds: Set<string>) => {
+    if (userIds.size === 0 || !options.onDevicesNotRefreshed) return;
+    try {
+      options.onDevicesNotRefreshed({ threadId: roomId, userIds: [...userIds] });
+    } catch (cause) {
+      console.warn('[matrix] onDevicesNotRefreshed failed:', cause);
+    }
+  };
+
+  /**
+   * One check of the room's devices, refreshing the SDK's when one is missing.
+   * Resolves with the members whose server couldn't be reached.
+   */
+  async function checkOnce(roomId: string, deadline: number): Promise<Set<string>> {
     const crypto = client.getCrypto?.();
     const room = client.getRoom?.(roomId);
     if (!crypto || !room) throw new DevicesNotSecured();
@@ -229,7 +265,7 @@ export function createDeviceGate(deps: {
     ];
     const { devices: listed, failed: unreachable } = await deps.listDevices(members);
     const failed = new Set(unreachable);
-    if ((await unsettled(crypto, members, listed, failed)).length === 0) return;
+    if ((await unsettled(crypto, members, listed)).length === 0) return failed;
     const since = deps.queries.mark();
     await crypto.markAllTrackedUsersAsDirty();
     let kicked = 0;
@@ -240,15 +276,17 @@ export function createDeviceGate(deps: {
         crypto.prepareToEncrypt(room);
         kicked = Date.now();
       }
-      const missing = await unsettled(crypto, members, listed, failed);
-      if (missing.length === 0) return;
+      const missing = await unsettled(crypto, members, listed);
+      if (missing.length === 0) return failed;
       // The SDK has asked about them since the refresh and its whole answer has
       // arrived. Reading their devices through the SDK waits for it to store that
       // answer; devices still missing after that are ones it rejected, which get
-      // nothing.
+      // nothing, or belong to someone whose server it couldn't reach this time,
+      // whose known devices are used.
       if (missing.every((userId) => deps.queries.answeredSince(userId, since))) {
         await crypto.getUserDeviceInfo(missing);
-        return;
+        for (const userId of missing) if (deps.queries.unreachable(userId)) failed.add(userId);
+        return failed;
       }
       if (Date.now() >= deadline) throw new DevicesNotSecured();
       await pause(POLL_EVERY_MS);
@@ -264,10 +302,11 @@ export function createDeviceGate(deps: {
     try {
       for (;;) {
         const before = generation(roomId);
-        await Promise.race([checkOnce(roomId, deadline), timeout]);
+        const failed = await Promise.race([checkOnce(roomId, deadline), timeout]);
         if (stop.signal.aborted) throw new GateStopped();
         if (generation(roomId) === before) {
           secured.add(roomId);
+          notRefreshed(roomId, failed);
           return;
         }
       }

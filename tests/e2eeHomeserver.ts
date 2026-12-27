@@ -53,6 +53,9 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
   let failQuery: ((fromSdk: boolean) => boolean) | undefined;
   /** The SDK's `/keys/query` answers send their headers at once and their body this much later. */
   let sdkQueryBodyDelayMs = 0;
+  /** While set, the SDK's `/keys/query` answers send their headers and never their body. */
+  let hangSdkQueryBodies = false;
+  let hung: ReadableStreamDefaultController<Uint8Array>[] = [];
   /** Servers that can't be reached over federation: `/keys/query` lists them under `failures`. */
   let unreachable = new Set<string>();
   const serverOf = (userId: string) => userId.slice(userId.indexOf(':') + 1);
@@ -431,6 +434,16 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
     // matrix-js-sdk always sends `Accept: application/json`; the transport's own device query doesn't.
     const fromSdk = headers.get('Accept') === 'application/json';
     const answer = await handle(method, url, device, body, init?.signal, fromSdk);
+    if (fromSdk && hangSdkQueryBodies && url.pathname.endsWith('/keys/query')) {
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            hung.push(controller);
+          },
+        }),
+        { status: answer.status, headers: answer.headers }
+      );
+    }
     if (fromSdk && sdkQueryBodyDelayMs && url.pathname.endsWith('/keys/query')) {
       const text = await answer.text();
       const delay = sdkQueryBodyDelayMs;
@@ -465,6 +478,17 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
     setSdkQueryBodyDelay: (ms: number) => {
       sdkQueryBodyDelayMs = ms;
     },
+    /** Send the headers of the SDK's `/keys/query` answers and never their body, until `dropHungBodies`. */
+    hangSdkQueryBodies: () => {
+      hangSdkQueryBodies = true;
+    },
+    /** Drop the connections of the hung answers (their bodies error), and stop hanging new ones. */
+    dropHungBodies: () => {
+      hangSdkQueryBodies = false;
+      for (const controller of hung) controller.error(new TypeError('connection reset'));
+      hung = [];
+    },
+    hungBodies: () => hung.length,
     /** Make these servers unreachable: `/keys/query` lists them under `failures`. */
     setUnreachable: (servers: string[]) => {
       unreachable = new Set(servers);
