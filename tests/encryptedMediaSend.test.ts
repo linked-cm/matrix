@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as sdk from 'matrix-js-sdk';
 import { decryptAttachment } from '../src/attachment.js';
-import { jpeg } from './imageFixtures.js';
+import { readFileSync } from 'node:fs';
+import { gif, jpeg } from './imageFixtures.js';
 import { callHook, prepareEncryptedPhoto } from '../src/encryptedMedia.js';
 import {
   createMatrixMessaging,
@@ -411,6 +412,42 @@ describe('encryptedMedia sends only end to end', () => {
     expect(sendEvent).not.toHaveBeenCalled();
     expect(fetches.filter((f) => f.url.includes('/api/matrix/send'))).toEqual([]);
     transport.stop();
+  });
+
+  it("the sender's own photo shows at once, with or without a relay policy", async () => {
+    for (const [name, setup] of [
+      ['no relay policy', {}],
+      ['relay policy, direct encrypted sends allowed', { enforcement: ENFORCED(true) }],
+    ] as const) {
+      sendEvent.mockClear();
+      const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }));
+      const transport = await open(h.options, setup);
+      transport.sendMedia!(SECRET, photo());
+      await vi.waitFor(() => expect(sendEvent, name).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(transport.messages(SECRET).some((m) => m.id === '$sent'), name).toBe(true));
+      const echo = transport.messages(SECRET).find((m) => m.id === '$sent')!;
+      expect(echo.mine, name).toBe(true);
+      transport.stop();
+    }
+  });
+
+  it('refuses to send a GIF whose frame is larger than its screen and maxPixels', async () => {
+    const crafted = readFileSync(new URL('./fixtures/gif-screen-1x1-frame-6000x5000.gif', import.meta.url));
+    const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }));
+    const transport = await open(h.options);
+    transport.sendMedia!(SECRET, photo({ blob: new Blob([new Uint8Array(crafted)]), mimeType: 'image/gif', name: 'x.gif' }));
+    await vi.waitFor(() => expect(h.refusals).toHaveLength(1));
+    expect((h.refusals[0] as any).code).toBe('unsupported');
+    expect(h.upload).not.toHaveBeenCalled();
+    transport.stop();
+
+    const ok = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }));
+    const second = await open(ok.options);
+    const animated = gif(320, 240, Array.from({ length: 12 }, () => ({ width: 320, height: 240 })));
+    second.sendMedia!(SECRET, photo({ blob: new Blob([animated]), mimeType: 'image/gif', name: 'a.gif' }));
+    await vi.waitFor(() => expect(sendEvent).toHaveBeenCalled());
+    expect(ok.refusals).toEqual([]);
+    second.stop();
   });
 
   it('control: with direct encrypted sends allowed at post level, or no relay policy, the client sends it with Megolm', async () => {

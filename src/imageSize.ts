@@ -23,11 +23,50 @@ function png(b: Uint8Array): ImageSize | undefined {
   return { width: be32(b, 16), height: be32(b, 20) };
 }
 
+/** The most image descriptors (frames) a GIF may have before it is refused. */
+export const GIF_MAX_FRAMES = 10_000;
+
+/**
+ * A GIF's size as browsers decode it: they grow the canvas to fit any frame
+ * larger than the logical screen, so this walks every block and takes the
+ * largest extent of the screen and each frame. Each step skips a whole block
+ * or sub-block, so the walk is linear in the file's length. Anything unknown,
+ * truncated, without a frame or with more than `GIF_MAX_FRAMES` frames is
+ * refused.
+ */
 function gif(b: Uint8Array): ImageSize | undefined {
-  if (b.length < 10) return undefined;
+  if (b.length < 13) return undefined;
   const head = ascii(b, 0, 6);
   if (head !== 'GIF87a' && head !== 'GIF89a') return undefined;
-  return { width: le16(b, 6), height: le16(b, 8) };
+  let width = le16(b, 6);
+  let height = le16(b, 8);
+  const tableSize = (packed: number) => (packed & 0x80 ? 3 << ((packed & 0x07) + 1) : 0);
+  let i = 13 + tableSize(b[10]!);
+  /** Skip data sub-blocks up to and including the terminator; past the end when truncated. */
+  const skipSubBlocks = (at: number): number => {
+    while (at < b.length && b[at] !== 0) at += 1 + b[at]!;
+    return at + 1;
+  };
+  let frames = 0;
+  while (i < b.length) {
+    const block = b[i]!;
+    if (block === 0x3b) return frames > 0 ? { width, height } : undefined; // trailer
+    if (block === 0x21) {
+      if (i + 2 >= b.length) return undefined;
+      i = skipSubBlocks(i + 2); // introducer, label, then sub-blocks
+    } else if (block === 0x2c) {
+      if (i + 10 > b.length) return undefined;
+      frames += 1;
+      if (frames > GIF_MAX_FRAMES) return undefined;
+      width = Math.max(width, le16(b, i + 1) + le16(b, i + 5));
+      height = Math.max(height, le16(b, i + 3) + le16(b, i + 7));
+      // Descriptor, local colour table, LZW minimum code size, then image sub-blocks.
+      i = skipSubBlocks(i + 10 + tableSize(b[i + 9]!) + 1);
+    } else {
+      return undefined;
+    }
+  }
+  return undefined; // no trailer: truncated
 }
 
 function jpeg(b: Uint8Array): ImageSize | undefined {

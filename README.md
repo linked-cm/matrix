@@ -262,9 +262,11 @@ const transport = await createMatrixMessaging(session, chat, {
   post level; the SDK must also see the room as encrypted. Otherwise nothing
   is encrypted or uploaded, and `onSendRefused` gets `unsupported`. The check
   runs again after the upload, before the send.
-- The photo's dimensions are read from its own header. A photo the header
-  can't be read from, or with more than `maxPixels` (default 4096 × 4096),
-  is refused as `unsupported`.
+- The photo's dimensions are read from its own header. For a GIF, every
+  frame counts, because browsers grow the canvas to fit a frame larger than
+  the logical screen. A photo whose header can't be read (for a GIF: an
+  unknown or truncated block, no frame, or more than 10 000 frames), or with
+  more than `maxPixels` (default 4096 × 4096), is refused as `unsupported`.
 - The photo is encrypted on the device with a fresh key and iv.
 - `upload` gets the ciphertext, the `file` draft (`key`, `iv`, `hashes.sha256`
   and `v`, with no `url`), and the app's upload object as passed to

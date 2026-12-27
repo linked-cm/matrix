@@ -2,7 +2,8 @@ import { resolveObjectURL } from 'node:buffer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as sdk from 'matrix-js-sdk';
 import { encryptAttachment } from '../src/attachment.js';
-import { jpeg } from './imageFixtures.js';
+import { readFileSync } from 'node:fs';
+import { gif, jpeg } from './imageFixtures.js';
 import {
   createMatrixMessaging,
   type MatrixEncryptedMediaOptions,
@@ -321,6 +322,21 @@ describe('encryptedMedia show', () => {
     const third = await open(unreadable.content, withHooks());
     await vi.waitFor(() => expect(third.message()!.text).toMatch(/^Not shown: unsupported: /));
     third.transport.stop();
+  });
+
+  it('refuses a GIF whose frame is larger than its 1×1 screen; control: a normal animated GIF is shown', async () => {
+    const crafted = new Uint8Array(readFileSync(new URL('./fixtures/gif-screen-1x1-frame-6000x5000.gif', import.meta.url)));
+    const bomb = await photoEvent({ info: { mimetype: 'image/gif', w: 1, h: 1 } }, undefined, crafted);
+    const first = await open(bomb.content, withHooks());
+    await vi.waitFor(() => expect(first.message()!.text).toMatch(/^Not shown: unsupported: /));
+    expect(first.message()!.media).toBeUndefined();
+    first.transport.stop();
+
+    const animated = gif(320, 240, Array.from({ length: 12 }, (_, i) => ({ left: i, width: 300, height: 240 })));
+    const normal = await photoEvent({ info: { mimetype: 'image/gif', w: 320, h: 240 } }, undefined, animated);
+    const second = await open(normal.content, withHooks());
+    await vi.waitFor(() => expect(second.message()!.media).toBeDefined());
+    second.transport.stop();
   });
 
   it('control: a photo at exactly maxPixels is shown', async () => {
