@@ -51,8 +51,12 @@ import {
   fetchMatrixSession,
   type MatrixCryptoApi,
   type MatrixCryptoContext,
+  type MatrixEncryptedMediaCheck,
+  type MatrixEncryptedMediaOptions,
+  type MatrixMediaRefusal,
   type MatrixMessagingOptions,
 } from '@linked.cm/matrix/client';
+import { decryptAttachment, encryptAttachment } from '@linked.cm/matrix/attachment';
 import { useMatrixTransport, type MatrixTransportOptions } from '@linked.cm/matrix/react';
 
 const options: MatrixMessagingOptions = {
@@ -67,9 +71,16 @@ const options: MatrixMessagingOptions = {
     await crypto.bootstrapSecretStorage({ createSecretStorageKey: async () => key, setupNewKeyBackup: true });
   },
 };
-const hook: Partial<MatrixTransportOptions> = { onCrypto: options.onCrypto };
+const media: MatrixEncryptedMediaOptions = {
+  upload: async ({ ciphertext, file }, { signal }) =>
+    signal.aborted || ciphertext.size === 0 ? { ok: false, reason: 'stopped' } : { ok: true, url: 'mxc://hs/' + file.hashes.sha256 },
+  verify: (check: MatrixEncryptedMediaCheck) => (check.file.v === 'v2' ? { ok: true } : { ok: false, reason: 'old' }),
+  onSendRefused: (refusal: MatrixMediaRefusal) => void refusal.code,
+  placeholderText: (status) => (status.state === 'loading' ? 'Loading' : status.refusal.reason),
+};
+const hook: Partial<MatrixTransportOptions> = { onCrypto: options.onCrypto, encryptedMedia: media };
 
-export { createMatrixMessaging, fetchMatrixSession, hook, options, resolveMatrixNamespace, useMatrixTransport };
+export { createMatrixMessaging, decryptAttachment, encryptAttachment, fetchMatrixSession, hook, media, options, resolveMatrixNamespace, useMatrixTransport };
 `;
 
 let work: string;
@@ -123,7 +134,7 @@ function typeCheck(dir: string): { ok: boolean; output: string } {
 
 describe('published type files', () => {
   it('never import matrix-js-sdk', () => {
-    for (const file of ['client.d.ts', 'react.d.ts', 'index.d.ts']) {
+    for (const file of ['client.d.ts', 'react.d.ts', 'index.d.ts', 'attachment.d.ts', 'encryptedMedia.d.ts']) {
       const text = readFileSync(join(emitted, 'lib', 'esm', file), 'utf8');
       expect(text, file).not.toMatch(/from ['"]matrix-js-sdk/);
     }

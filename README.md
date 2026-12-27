@@ -215,6 +215,88 @@ matrix-js-sdk, which stays an optional peer. The objects at run time are the
 SDK's own. For the rest of its API, cast:
 `crypto as unknown as CryptoApi` (from `matrix-js-sdk/lib/crypto-api`).
 
+### Photos in encrypted rooms
+
+Without options, `sendMedia` into an encrypted room drops the photo, and a
+received encrypted photo shows only its file name. With `encryptedMedia`, the
+transport sends and shows photos as Matrix encrypted attachments: `m.image`
+with an encrypted `file` (AES-256-CTR, `v2`), per the client-server spec. The
+app routes every upload through its own server, which can scan it before
+anything reaches the homeserver. Only photos (JPEG, PNG, GIF and WebP) go
+through the hooks. Message text never does.
+
+```ts
+const transport = await createMatrixMessaging(session, chat, {
+  encryptedMedia: {
+    // The photo is already encrypted on the device. Send the ciphertext to the app's own
+    // route; that server checks it and uploads it.
+    upload: async ({ ciphertext, file, upload }, { signal, mxid }) => {
+      const res = await fetch('/api/chat/media/encrypted', {
+        method: 'POST',
+        body: await sealForScanner(ciphertext, file, upload), // the app's own envelope
+        signal,
+      });
+      if (!res.ok) return { ok: false, reason: 'This photo was not sent.' };
+      const { mxc, receipt } = await res.json();
+      return { ok: true, url: mxc, content: { 'org.example.scan_receipt': receipt } };
+    },
+    // Before a received photo is shown.
+    verify: async ({ content, file, ciphertextSha256 }) =>
+      (await checkReceipt(content['org.example.scan_receipt'], file, ciphertextSha256))
+        ? { ok: true }
+        : { ok: false, reason: "This photo couldn't be checked, so it isn't shown." },
+    onSendRefused: ({ threadId, code, reason }) => showComposerError(threadId, reason),
+    placeholderText: (status) =>
+      status.state === 'loading' ? 'Loading photo…' : status.refusal.reason,
+  },
+});
+```
+
+**Sending.**
+
+- The photo is encrypted on the device with a fresh key and iv.
+- `upload` gets the ciphertext, the `file` draft (`key`, `iv`, `hashes.sha256`
+  and `v`, with no `url`), and the app's upload object as passed to
+  `sendMedia`. Extra fields the app put on that object pass through, for
+  example digests of the original file.
+- It answers `{ ok: true, url, content? }` with the mxc URL it uploaded the
+  ciphertext to. The transport then sends `m.image` with
+  `file: { ...draft, url }` and `info`. `content` adds fields to the event,
+  for example a scan receipt. It never replaces `msgtype`, `body`, `url`,
+  `file`, `info` or relations.
+- Every other outcome sends nothing (fail closed) and calls `onSendRefused`
+  with `{ threadId, code, reason }`. The outcomes and their codes:
+  - `{ ok: false, reason }` from the hook: `refused`, and `reason` is passed
+    on.
+  - A throw, a rejection, no answer within `timeoutMs` (default 60 s), or
+    encryption not ready: `unavailable`.
+  - A malformed answer, or an answer without an mxc URL: `invalid`.
+  - Not a photo of an allowed type, or larger than `maxBytes` (default
+    16 MiB): `unsupported`.
+  - A failed send after the upload: `send-failed`.
+- The second argument is `{ signal, mxid, deviceId }`. `signal` aborts on
+  timeout and on `stop()`. A stopped transport sends nothing.
+
+**Showing.**
+
+- The ciphertext is downloaded with the session's access token, from the
+  authenticated media path, falling back to the legacy one.
+- Its SHA-256 must equal the event's `hashes.sha256`.
+- `verify` (optional) is then asked with the event's content, the file and
+  the ciphertext's hash. Only `{ ok: true }` lets the photo through.
+- The photo is decrypted into an object URL in `media.url`.
+- Until then, and when any step fails, the message has no `media`. Its text
+  is `placeholderText({ state: 'loading' })` or
+  `placeholderText({ state: 'refused', refusal })`. Without `placeholderText`
+  it stays as before: the file name.
+- `stop()` revokes the object URLs.
+
+`encryptedMedia.upload` must be a function. An object without one rejects
+`createMatrixMessaging`. Unencrypted rooms are unchanged. Thumbnails, and files
+other than photos, are not sent in encrypted rooms. The attachment helpers
+(`encryptAttachment`, `decryptAttachment`) are exported from
+`@linked.cm/matrix/attachment` for servers and tests.
+
 ## Identity
 
 The Matrix localpart is a stable, opaque, non-PII derivation of the canonical
