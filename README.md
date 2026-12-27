@@ -259,6 +259,13 @@ const transport = await createMatrixMessaging(session, chat, {
   `/keys/query` is used only for the comparison. To tell its queries apart,
   the SDK client is given a `fetchFn` that notes which people each of the
   SDK's `/keys/query` requests covered. That happens only with this option.
+  An SDK answer counts only once its whole body has arrived, and the devices
+  are then read through the SDK, which waits for it to store them.
+- A member whose homeserver can't be reached (listed under `failures`) is
+  never skipped. The send waits for an SDK answer for them, and is refused
+  at the timeout if none comes. After a failure the SDK waits a while (about
+  15 s) before asking that server again, so a retry soon after can be refused
+  too. Nothing is sent to a stale device list.
 - Sends into a room already checked don't wait. Sends made while a room is
   checked wait too, and go out in order.
 - While sends wait, `onPending({ threadId, pending: true })` is called, then

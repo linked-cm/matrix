@@ -87,10 +87,28 @@ export function deviceRefreshOptions(value: unknown): MatrixDeviceRefreshOptions
 const KICK_EVERY_MS = 1_000;
 const POLL_EVERY_MS = 100;
 
+/** The server name of a user id (`@local:server`). */
+const serverOf = (userId: string) => userId.slice(userId.indexOf(':') + 1);
+
+/** The servers a `/keys/query` answer lists under `failures` (unreachable), or `undefined` if it isn't JSON. */
+function failedServers(text: string): Set<string> | undefined {
+  try {
+    const answer = JSON.parse(text) as { failures?: Record<string, unknown> };
+    return new Set(Object.keys(answer?.failures ?? {}));
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Watches the SDK client's own `/keys/query` requests, through the `fetchFn`
  * given to `createClient`, so the gate knows when the SDK's refreshed device
  * query for a person has come back. Only the SDK's requests pass through it.
+ *
+ * An answer counts only once its whole body has arrived (it is read here and
+ * handed on unchanged), and never for a person whose server the answer lists
+ * under `failures`. The gate then reads the devices through the SDK, which
+ * waits for the SDK to store that answer.
  */
 export function createKeyQueryWatch() {
   let started = 0;
@@ -108,10 +126,15 @@ export function createKeyQueryWatch() {
       users = [];
     }
     const response = await globalThis.fetch(input, init);
-    if (response.ok) {
-      for (const user of users) answered.set(user, Math.max(answered.get(user) ?? 0, sequence));
+    if (!response.ok) return response;
+    const text = await response.text();
+    const failed = failedServers(text);
+    if (failed) {
+      for (const user of users) {
+        if (!failed.has(serverOf(user))) answered.set(user, Math.max(answered.get(user) ?? 0, sequence));
+      }
     }
-    return response;
+    return new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers });
   };
   return {
     fetchFn,
@@ -127,8 +150,11 @@ export function createDeviceGate(deps: {
   client: any;
   mxid: string;
   options: MatrixDeviceRefreshOptions;
-  /** The members' devices as the homeserver lists them (`/keys/query`, outside the SDK). */
-  listDevices: (userIds: string[]) => Promise<Record<string, Record<string, unknown>>>;
+  /**
+   * The members' devices as the homeserver lists them (`/keys/query`, outside
+   * the SDK), and the members whose server it couldn't reach (`failures`).
+   */
+  listDevices: (userIds: string[]) => Promise<{ devices: Record<string, Record<string, unknown>>; failed: string[] }>;
   /** The SDK's own device queries. */
   queries: ReturnType<typeof createKeyQueryWatch>;
   isEncrypted: (roomId: string) => boolean;
@@ -181,10 +207,16 @@ export function createDeviceGate(deps: {
     deps.changed();
   };
 
-  /** The members with a device the homeserver lists that the SDK's crypto doesn't know. */
-  async function withMissingDevices(crypto: any, members: string[], listed: Record<string, Record<string, unknown>>) {
+  /**
+   * The members not yet settled: a device the homeserver lists that the SDK's
+   * crypto doesn't know, or a server the homeserver couldn't reach (so their
+   * devices are unknown, and only an SDK answer for them settles it).
+   */
+  async function unsettled(crypto: any, members: string[], listed: Record<string, Record<string, unknown>>, failed: Set<string>) {
     const known: Map<string, Map<string, unknown>> = await crypto.getUserDeviceInfo(members);
-    return members.filter((userId) => Object.keys(listed[userId] ?? {}).some((deviceId) => !known.get(userId)?.has(deviceId)));
+    return members.filter(
+      (userId) => failed.has(userId) || Object.keys(listed[userId] ?? {}).some((deviceId) => !known.get(userId)?.has(deviceId))
+    );
   }
 
   /** One check of the room's devices, refreshing the SDK's when one is missing. */
@@ -195,8 +227,9 @@ export function createDeviceGate(deps: {
     const members = [
       ...new Set<string>([mxid, ...(await room.getEncryptionTargetMembers()).map((m: any) => m.userId)]),
     ];
-    const listed = await deps.listDevices(members);
-    if ((await withMissingDevices(crypto, members, listed)).length === 0) return;
+    const { devices: listed, failed: unreachable } = await deps.listDevices(members);
+    const failed = new Set(unreachable);
+    if ((await unsettled(crypto, members, listed, failed)).length === 0) return;
     const since = deps.queries.mark();
     await crypto.markAllTrackedUsersAsDirty();
     let kicked = 0;
@@ -207,11 +240,12 @@ export function createDeviceGate(deps: {
         crypto.prepareToEncrypt(room);
         kicked = Date.now();
       }
-      const missing = await withMissingDevices(crypto, members, listed);
+      const missing = await unsettled(crypto, members, listed, failed);
       if (missing.length === 0) return;
-      // The SDK has asked about them since the refresh and has its answer: the
-      // devices still missing are ones it rejected, which get nothing. (Reading
-      // the devices again waits for the SDK to finish storing that answer.)
+      // The SDK has asked about them since the refresh and its whole answer has
+      // arrived. Reading their devices through the SDK waits for it to store that
+      // answer; devices still missing after that are ones it rejected, which get
+      // nothing.
       if (missing.every((userId) => deps.queries.answeredSince(userId, since))) {
         await crypto.getUserDeviceInfo(missing);
         return;

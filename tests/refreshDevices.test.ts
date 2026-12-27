@@ -140,11 +140,13 @@ async function rejoin(opts: {
   options?: MatrixMessagingOptions;
   /** A relay policy that lets this client send into encrypted rooms itself. */
   directEncrypted?: boolean;
+  /** The reader's homeserver, when not the sender's (federation). */
+  readerServer?: string;
 }) {
   hs = e2eeHomeserver({ deviceLists: opts.mode });
   vi.stubGlobal('fetch', hs.fetch);
   const ANA = hs.register('ana');
-  const SARAH = hs.register('sarah');
+  const SARAH = hs.register('sarah', opts.readerServer && opts.senderIs === 'ana' ? opts.readerServer : undefined);
   const room = hs.createRoom(ANA, [{ type: NS.roomMarkerType, content: { tier: 'personal' } }]);
   hs.join(room, SARAH);
   const [S, R] = opts.senderIs === 'ana' ? [ANA, SARAH] : [SARAH, ANA];
@@ -310,6 +312,70 @@ describe('refreshDevicesBeforeSend: devices the SDK rejects never hold a room up
     expect(sends().length).toBe(before);
     expect(toDevice('BAD')).toBe(0);
   }, 60_000);
+
+  it("a slow answer: the send waits until the SDK has the whole answer and has stored it, and is readable", async () => {
+    const pending: Array<{ pending: boolean; at: number }> = [];
+    const { transport, read, room } = await rejoin({
+      mode: 'last-joiner',
+      senderIs: 'ana',
+      first: 'ana',
+      options: { refreshDevicesBeforeSend: { timeoutMs: 20_000, onPending: (p) => pending.push({ pending: p.pending, at: Date.now() }) } },
+    });
+    pending.length = 0;
+    hs.setSdkQueryBodyDelay(7_000); // the SDK's device answers: headers at once, body 7 s later
+    const before = sends().length;
+    const started = Date.now();
+    transport.send(room, 'first after');
+    expect(await readBy(read, room, 'first after', 20_000)).toBe('first after');
+    expect(pending.map((p) => p.pending)).toEqual([true, false]);
+    expect(pending[1]!.at - started).toBeGreaterThanOrEqual(6_500);
+    expect(sends().length).toBe(before + 1);
+    expect(plaintextSends()).toEqual([]);
+  }, 60_000);
+
+  it('control: with a slow answer, a bad-signature device still never holds the room up', async () => {
+    const refusals: MatrixSendRefusal[] = [];
+    const { transport, read, room, senderSession, R } = await rejoin({
+      mode: 'last-joiner',
+      senderIs: 'ana',
+      first: 'ana',
+      options: { refreshDevicesBeforeSend: { timeoutMs: 10_000, onSendRefused: (r) => refusals.push(r) } },
+    });
+    hs.addBadDevice(R);
+    await synced(senderSession);
+    hs.setSdkQueryBodyDelay(1_500);
+    transport.send(room, 'first after');
+    expect(await readBy(read, room, 'first after', 10_000)).toBe('first after');
+    expect(refusals).toEqual([]);
+    expect(toDevice('BAD')).toBe(0);
+  }, 60_000);
+
+  it("a member's server unreachable over federation: nothing is sent to a stale device list; refused at the timeout, and the retry sends once it's back", async () => {
+    const refusals: MatrixSendRefusal[] = [];
+    const { transport, read, room } = await rejoin({
+      mode: 'last-joiner',
+      senderIs: 'ana',
+      first: 'ana',
+      readerServer: 'remote.example',
+      options: { refreshDevicesBeforeSend: { timeoutMs: 2_000, onSendRefused: (r) => refusals.push(r) } },
+    });
+    hs.setUnreachable(['remote.example']);
+    const before = sends().length;
+    transport.send(room, 'first after');
+    await until('the refusal', () => refusals.length === 1, 6_000);
+    expect(refusals[0]).toMatchObject({ code: 'unavailable', reason: DEVICES_NOT_SECURED });
+    expect(sends().length).toBe(before);
+    hs.setUnreachable([]);
+    // The SDK waits a while (about 15 s) before asking a server that failed again, so a person may
+    // retry more than once; every refusal carries its retry, and none sends to the stale list.
+    const t0 = Date.now();
+    let retried = 0;
+    while (sends().length === before && Date.now() - t0 < 50_000) {
+      if (refusals.length > retried) refusals[retried++]!.retry();
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(await readBy(read, room, 'first after')).toBe('first after');
+  }, 90_000);
 
   it('control: without the option, the bad device changes nothing (as 3.6.0)', async () => {
     const { transport, read, room, senderSession, R } = await rejoin({ mode: 'spec', senderIs: 'ana', first: 'ana' });

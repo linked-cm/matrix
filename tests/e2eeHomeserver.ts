@@ -51,6 +51,11 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
   /** A hostile homeserver: every `/keys/query` answer adds a made-up device for this user. */
   let forgeFor: string | undefined;
   let failQuery: ((fromSdk: boolean) => boolean) | undefined;
+  /** The SDK's `/keys/query` answers send their headers at once and their body this much later. */
+  let sdkQueryBodyDelayMs = 0;
+  /** Servers that can't be reached over federation: `/keys/query` lists them under `failures`. */
+  let unreachable = new Set<string>();
+  const serverOf = (userId: string) => userId.slice(userId.indexOf(':') + 1);
   const devices = new Map<string, Device>(); // by token
   const rooms = new Map<string, RoomEvent[]>();
   let pos = 0;
@@ -135,8 +140,8 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
 
   // ── what tests call, as the app's server would ──
 
-  function register(localpart: string): string {
-    return `@${localpart}:${serverName}`;
+  function register(localpart: string, server = serverName): string {
+    return `@${localpart}:${server}`;
   }
 
   /** A new sign-in: a new device and access token for `userId`. */
@@ -347,7 +352,12 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
       if (queryDelayMs) await new Promise((resolve) => setTimeout(resolve, queryDelayMs));
       if (failQuery?.(fromSdk)) return json(500, { errcode: 'M_UNKNOWN', error: 'failed' });
       const deviceKeys: Record<string, Record<string, unknown>> = {};
+      const failures: Record<string, unknown> = {};
       for (const userId of Object.keys(body?.device_keys ?? {})) {
+        if (unreachable.has(serverOf(userId))) {
+          failures[serverOf(userId)] = { errcode: 'M_UNREACHABLE' };
+          continue;
+        }
         deviceKeys[userId] = {};
         for (const d of devicesOf(userId)) if (d.keys) deviceKeys[userId][d.deviceId] = d.keys;
         const real = Object.values(deviceKeys[userId])[0] as any;
@@ -359,7 +369,7 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
           deviceKeys[userId].FORGED = forged;
         }
       }
-      return json(200, { device_keys: deviceKeys, failures: {}, master_keys: {}, self_signing_keys: {}, user_signing_keys: {} });
+      return json(200, { device_keys: deviceKeys, failures, master_keys: {}, self_signing_keys: {}, user_signing_keys: {} });
     }
     if (path === '/keys/claim') {
       const out: Record<string, Record<string, Record<string, unknown>>> = {};
@@ -419,7 +429,24 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
     const body = typeof raw === 'string' && raw ? JSON.parse(raw) : undefined;
     await new Promise((resolve) => setTimeout(resolve, 1));
     // matrix-js-sdk always sends `Accept: application/json`; the transport's own device query doesn't.
-    return handle(method, url, device, body, init?.signal, headers.get('Accept') === 'application/json');
+    const fromSdk = headers.get('Accept') === 'application/json';
+    const answer = await handle(method, url, device, body, init?.signal, fromSdk);
+    if (fromSdk && sdkQueryBodyDelayMs && url.pathname.endsWith('/keys/query')) {
+      const text = await answer.text();
+      const delay = sdkQueryBodyDelayMs;
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            setTimeout(() => {
+              controller.enqueue(new TextEncoder().encode(text));
+              controller.close();
+            }, delay);
+          },
+        }),
+        { status: answer.status, headers: answer.headers }
+      );
+    }
+    return answer;
   }
 
   return {
@@ -434,6 +461,14 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
     addBadDevice,
     setState,
     requests,
+    /** Send the body of the SDK's `/keys/query` answers `ms` after their headers. */
+    setSdkQueryBodyDelay: (ms: number) => {
+      sdkQueryBodyDelayMs = ms;
+    },
+    /** Make these servers unreachable: `/keys/query` lists them under `failures`. */
+    setUnreachable: (servers: string[]) => {
+      unreachable = new Set(servers);
+    },
     /** Answer `/keys/query` with a 500 when `fails(fromSdk)` says so. */
     failKeyQueries: (fails: ((fromSdk: boolean) => boolean) | undefined) => {
       failQuery = fails;

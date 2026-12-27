@@ -1111,8 +1111,15 @@ export async function createMatrixMessaging(
             }
           );
           if (!response.ok) throw new Error(`keys/query failed (${response.status})`);
-          const answer = (await response.json()) as { device_keys?: Record<string, Record<string, unknown>> };
-          return answer.device_keys ?? {};
+          const answer = (await response.json()) as {
+            device_keys?: Record<string, Record<string, unknown>>;
+            failures?: Record<string, unknown>;
+          };
+          const unreachable = new Set(Object.keys(answer.failures ?? {}));
+          return {
+            devices: answer.device_keys ?? {},
+            failed: userIds.filter((id) => unreachable.has(id.slice(id.indexOf(':') + 1))),
+          };
         },
         isEncrypted: (roomId) =>
           snapshotsById.get(roomId)?.encrypted === true ||
