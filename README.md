@@ -107,6 +107,73 @@ before. In `useMatrixTransport` the option is read when the transport
 connects, like the hook's other options, so a change takes effect on the next
 connect.
 
+### Encryption keys and devices
+
+Four opt-in options let an app manage end-to-end encryption keys and devices.
+Each is off by default, and with none set the client is created and started
+exactly as before.
+
+```ts
+const transport = await createMatrixMessaging(session, chat, {
+  // Pass matrix-js-sdk CryptoCallbacks to createClient, for example to supply the secret-storage (recovery) key.
+  cryptoCallbacks: {
+    getSecretStorageKey: async ({ keys }) => {
+      const { keyId, key } = await fetchRecoveryKey(); // the app's own route
+      return keys[keyId] ? [keyId, key] : null;
+    },
+  },
+  // One IndexedDB crypto store per person and device, not one per browser.
+  cryptoDatabasePrefix: ({ deviceId }) => `app-chat-${deviceId}`,
+  // Called once with client.getCrypto() after the first sync.
+  onCrypto: async (crypto) => {
+    const { defaultKeyId } = await crypto.getSecretStorageStatus();
+    if (!defaultKeyId) {
+      await crypto.bootstrapCrossSigning({});
+      await crypto.bootstrapSecretStorage({
+        // Save the new key where the person can fetch it again, before it is used.
+        createSecretStorageKey: async () => {
+          const key = await crypto.createRecoveryKeyFromPassphrase();
+          await saveRecoveryKey(key); // the app's own route
+          return key;
+        },
+        setupNewKeyBackup: true,
+      });
+    } else {
+      await crypto.bootstrapCrossSigning({});
+      await crypto.loadSessionBackupPrivateKeyFromSecretStorage();
+      await crypto.checkKeyBackupAndEnable();
+      void crypto.restoreKeyBackup();
+    }
+  },
+  // Leave rooms the viewer has left or been banned from out of spaces and threads.
+  hideLeftRooms: true,
+});
+```
+
+- `cryptoCallbacks` goes to `createClient` as given, so the SDK calls it
+  whenever it needs the key (for example `getSecretStorageKey`). Without it,
+  `createClient` gets no `cryptoCallbacks` key.
+- `cryptoDatabasePrefix` goes to `initRustCrypto({ cryptoDatabasePrefix })`.
+  It can be a string, or a function of `{ mxid, deviceId }`. Without it, the
+  SDK keeps one store per browser (`matrix-js-sdk`). Then a second account or
+  device on that browser fails with "the account in the store doesn't match".
+  A prefix that is not a non-empty string rejects `createMatrixMessaging`.
+  Without the option, `initRustCrypto()` is called with no arguments.
+- `onCrypto` gets the SDK's `CryptoApi` once, after the first completed sync
+  (`PREPARED`). That is the time to call `bootstrapCrossSigning`,
+  `bootstrapSecretStorage`, `loadSessionBackupPrivateKeyFromSecretStorage`,
+  `checkKeyBackupAndEnable` and `restoreKeyBackup`. It is not called when
+  encryption failed to start, or after `stop()`. The transport does not wait
+  for it. If it throws or rejects, the error is logged and chat carries on.
+  Messages that decrypt once keys arrive show up without a reload.
+- `hideLeftRooms` (only `true`) leaves out rooms where the viewer's membership
+  is `leave` or `ban`. It applies at every projection, so a room disappears
+  once the viewer leaves it. Invites and joined rooms still show.
+
+`useMatrixTransport` takes the same four options and reads them when it
+connects. Use the function form of `cryptoDatabasePrefix` there, because the
+device is known only once the session route answers.
+
 ## Identity
 
 The Matrix localpart is a stable, opaque, non-PII derivation of the canonical

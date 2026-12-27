@@ -41,6 +41,21 @@ import {
   type MatrixEnforcementSession,
 } from './enforcement.js';
 import { canonicalWebId, isRelayIdentityMxid, mxidForWebId } from './mxid.js';
+import type { ICreateClientOpts, MatrixClient } from 'matrix-js-sdk';
+
+/** matrix-js-sdk's crypto API, as `MatrixClient.getCrypto()` returns it. */
+export type MatrixCryptoApi = NonNullable<ReturnType<MatrixClient['getCrypto']>>;
+/** matrix-js-sdk's `CryptoCallbacks`, as `createClient` takes them. */
+export type MatrixCryptoCallbacks = NonNullable<ICreateClientOpts['cryptoCallbacks']>;
+/** This device, for naming its crypto store. */
+export interface MatrixCryptoDevice {
+  mxid: string;
+  deviceId: string;
+}
+/** A crypto store name prefix, or a function giving one for this device. */
+export type MatrixCryptoDatabasePrefix =
+  | string
+  | ((device: MatrixCryptoDevice) => string);
 
 export interface MatrixSessionInfo {
   webId: string;
@@ -100,7 +115,58 @@ export interface MatrixMessagingOptions {
    * decides.
    */
   disableVoip?: boolean;
+  /**
+   * matrix-js-sdk `CryptoCallbacks`, passed to `createClient` as given. For
+   * example `getSecretStorageKey`, so the app supplies the secret-storage
+   * (recovery) key it holds for the person. Off by default: `createClient`
+   * gets no `cryptoCallbacks`.
+   */
+  cryptoCallbacks?: MatrixCryptoCallbacks;
+  /**
+   * Name prefix for this device's IndexedDB crypto store, passed to
+   * `initRustCrypto({ cryptoDatabasePrefix })`. A string, or a function of
+   * `{ mxid, deviceId }` so each person and device gets its own store (for
+   * example `` ({ deviceId }) => `app-chat-${deviceId}` ``). Without it the SDK
+   * keeps one store per browser (`matrix-js-sdk`), and a second account or
+   * device on that browser fails with "the account in the store doesn't
+   * match". The prefix must be a non-empty string; anything else rejects
+   * `createMatrixMessaging`. Off by default: `initRustCrypto()` is called with
+   * no arguments.
+   */
+  cryptoDatabasePrefix?: MatrixCryptoDatabasePrefix;
+  /**
+   * Called once with the client's crypto API (`client.getCrypto()`), after the
+   * first sync completes, so the app can set up or restore keys: for example
+   * `bootstrapCrossSigning`, `bootstrapSecretStorage`,
+   * `loadSessionBackupPrivateKeyFromSecretStorage`, `checkKeyBackupAndEnable`
+   * and `restoreKeyBackup`. Not called when encryption is unavailable, or after
+   * `stop()`. The transport does not wait for it; an error it throws or
+   * rejects with is logged, and the transport carries on. Off by default.
+   */
+  onCrypto?: (crypto: MatrixCryptoApi) => void | Promise<void>;
+  /**
+   * Leave rooms out of the transport's spaces and threads once the viewer has
+   * left them or been banned (membership `leave` or `ban`). Only `true` turns
+   * it on. Off by default: every room the SDK holds is shown.
+   */
+  hideLeftRooms?: boolean;
 }
+
+function resolveCryptoDatabasePrefix(
+  prefix: MatrixCryptoDatabasePrefix,
+  session: MatrixSessionInfo
+): string {
+  const name =
+    typeof prefix === 'function'
+      ? prefix({ mxid: session.mxid, deviceId: session.deviceId })
+      : prefix;
+  if (typeof name !== 'string' || name.trim().length === 0) {
+    throw new TypeError('cryptoDatabasePrefix must be a non-empty string');
+  }
+  return name;
+}
+
+const LEFT_MEMBERSHIPS = new Set(['leave', 'ban']);
 
 export interface FetchMatrixSessionOptions {
   name?: string;
@@ -364,16 +430,27 @@ export async function createMatrixMessaging(
     }
   );
   if (!probe.ok) throw new Error(`homeserver unreachable: ${probe.status}`);
+  const cryptoDatabasePrefix =
+    options.cryptoDatabasePrefix === undefined
+      ? undefined
+      : resolveCryptoDatabasePrefix(options.cryptoDatabasePrefix, session);
   const client = sdk.createClient({
     baseUrl: session.homeserverUrl,
     accessToken: session.accessToken,
     userId: session.mxid,
     deviceId: session.deviceId,
     ...(options.disableVoip === true ? { disableVoip: true } : {}),
+    ...(options.cryptoCallbacks && typeof options.cryptoCallbacks === 'object'
+      ? { cryptoCallbacks: options.cryptoCallbacks }
+      : {}),
   });
   let cryptoReady = false;
   try {
-    await (client as any).initRustCrypto?.();
+    if (cryptoDatabasePrefix === undefined) {
+      await (client as any).initRustCrypto?.();
+    } else {
+      await (client as any).initRustCrypto?.({ cryptoDatabasePrefix });
+    }
     cryptoReady = Boolean((client as any).getCrypto?.());
   } catch (cause) {
     cryptoReady = false;
@@ -428,8 +505,14 @@ export async function createMatrixMessaging(
     const ignored = options.hideIgnoredActors
       ? new Set<string>(client.getIgnoredUsers?.() ?? [])
       : undefined;
-    const rooms: RoomSnapshot[] = client
-      .getRooms()
+    const held = client.getRooms();
+    const rooms: RoomSnapshot[] = (
+      options.hideLeftRooms === true
+        ? held.filter(
+            (room: any) => !LEFT_MEMBERSHIPS.has(room.getMyMembership?.())
+          )
+        : held
+    )
       .map((room: any) =>
         snapshotRoom(
           room,
@@ -487,6 +570,23 @@ export async function createMatrixMessaging(
     client.on('accountData' as any, (event: any) => {
       if (event?.getType?.() === 'm.ignored_user_list') reproject();
     });
+  }
+  const onCrypto = options.onCrypto;
+  if (typeof onCrypto === 'function' && cryptoReady) {
+    let handedOver = false;
+    const handOver = (syncState: string) => {
+      if (handedOver || syncState !== 'PREPARED') return;
+      const crypto = (client as any).getCrypto?.();
+      if (!crypto) return;
+      handedOver = true;
+      client.off('sync' as any, handOver);
+      void Promise.resolve()
+        .then(() => (stopped ? undefined : onCrypto(crypto)))
+        .catch((cause) => {
+          console.warn('[matrix] onCrypto failed:', cause);
+        });
+    };
+    client.on('sync' as any, handOver);
   }
   await client.startClient({ initialSyncLimit: 30 });
 

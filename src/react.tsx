@@ -14,6 +14,9 @@ import type { Messaging } from '@linked.cm/messaging';
 import {
   createMatrixMessaging,
   fetchMatrixSession,
+  type MatrixCryptoApi,
+  type MatrixCryptoCallbacks,
+  type MatrixCryptoDatabasePrefix,
   type MatrixSessionHeaders,
 } from './client.js';
 import type { MatrixEnforcementRequirement } from './enforcement.js';
@@ -53,6 +56,18 @@ export interface MatrixTransportOptions {
    * like the other options here, so a change takes effect on the next connect.
    */
   disableVoip?: boolean;
+  /** SDK crypto callbacks for `createClient` (`MatrixMessagingOptions.cryptoCallbacks`). */
+  cryptoCallbacks?: MatrixCryptoCallbacks;
+  /**
+   * This device's crypto store name prefix, or a function of `{ mxid, deviceId }`
+   * giving one (`MatrixMessagingOptions.cryptoDatabasePrefix`). Use the function
+   * form here: the device is known only once the session route answers.
+   */
+  cryptoDatabasePrefix?: MatrixCryptoDatabasePrefix;
+  /** Called once with the crypto API after the first sync (`MatrixMessagingOptions.onCrypto`). */
+  onCrypto?: (crypto: MatrixCryptoApi) => void | Promise<void>;
+  /** Leave out rooms the viewer has left or been banned from (`MatrixMessagingOptions.hideLeftRooms`). */
+  hideLeftRooms?: boolean;
   /** Expose the seam (never credentials) on `window[debugHandle]` for devtools. */
   debugHandle?: string;
 }
@@ -102,6 +117,10 @@ async function connect(): Promise<void> {
   const hideIgnoredActors = options.hideIgnoredActors;
   const relayIdentityServer = options.relayIdentityServer;
   const disableVoip = options.disableVoip;
+  const cryptoCallbacks = options.cryptoCallbacks;
+  const cryptoDatabasePrefix = options.cryptoDatabasePrefix;
+  const onCrypto = options.onCrypto;
+  const hideLeftRooms = options.hideLeftRooms;
   const generation = ++connectGeneration;
   openedFor = webId;
   state = 'connecting';
@@ -121,6 +140,10 @@ async function connect(): Promise<void> {
       hideIgnoredActors,
       ...(relayIdentityServer === undefined ? {} : { relayIdentityServer }),
       ...(disableVoip === true ? { disableVoip } : {}),
+      ...(cryptoCallbacks === undefined ? {} : { cryptoCallbacks }),
+      ...(cryptoDatabasePrefix === undefined ? {} : { cryptoDatabasePrefix }),
+      ...(onCrypto === undefined ? {} : { onCrypto }),
+      ...(hideLeftRooms === true ? { hideLeftRooms } : {}),
     });
     if (generation !== connectGeneration) {
       transport.stop();
