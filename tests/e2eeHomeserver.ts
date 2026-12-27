@@ -48,12 +48,15 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
   const serverName = options.serverName ?? 'chat.example.org';
   let mode: DeviceListMode = options.deviceLists ?? 'spec';
   let queryDelayMs = 0;
+  /** A hostile homeserver: every `/keys/query` answer adds a made-up device for this user. */
+  let forgeFor: string | undefined;
+  let failQuery: ((fromSdk: boolean) => boolean) | undefined;
   const devices = new Map<string, Device>(); // by token
   const rooms = new Map<string, RoomEvent[]>();
   let pos = 0;
   let counter = 0;
   let waiters: Array<() => void> = [];
-  const requests: Array<{ method: string; path: string; user: string; device: string; body?: any; at: number }> = [];
+  const requests: Array<{ method: string; path: string; user: string; device: string; body?: any; at: number; fromSdk: boolean }> = [];
 
   const wake = () => {
     const now = waiters;
@@ -175,6 +178,38 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
     for (const state of extraState) append(roomId, { ...state, sender: creator, state_key: state.state_key ?? '' });
     return roomId;
   }
+  const randomKey = (bytes: number) => Buffer.from(globalThis.crypto.getRandomValues(new Uint8Array(bytes))).toString('base64').replace(/=+$/, '');
+  /**
+   * A device for `userId` whose keys carry a garbage self-signature, as one
+   * `/keys/upload` can make on Continuwuity (which accepts and lists it).
+   */
+  function addBadDevice(userId: string, deviceId = 'BAD'): void {
+    const device: Device = {
+      userId,
+      deviceId,
+      token: `bad-${++counter}`,
+      keys: {
+        user_id: userId,
+        device_id: deviceId,
+        algorithms: ['m.olm.v1.curve25519-aes-sha2', 'm.megolm.v1.aes-sha2'],
+        keys: { [`curve25519:${deviceId}`]: randomKey(32), [`ed25519:${deviceId}`]: randomKey(32) },
+        signatures: { [userId]: { [`ed25519:${deviceId}`]: randomKey(64) } },
+      },
+      oneTimeKeys: new Map([[`signed_curve25519:AAAA${counter}`, { key: randomKey(32), signatures: { [userId]: { [`ed25519:${deviceId}`]: randomKey(64) } } }]]),
+      fallbackKeys: new Map(),
+      toDevice: [],
+      changed: new Set(),
+      left: new Set(),
+      since: 0,
+    };
+    devices.set(device.token, device);
+    tell(userId, userId, 'changed');
+    for (const other of sharing(userId, pos)) tell(other, userId, 'changed');
+    wake();
+  }
+  /** Any state event, as an admin or the app's server would set it. */
+  const setState = (roomId: string, sender: string, type: string, content: Record<string, unknown>, stateKey = '') =>
+    append(roomId, { type, sender, state_key: stateKey, content });
   const join = (roomId: string, userId: string) =>
     append(roomId, { type: 'm.room.member', sender: userId, state_key: userId, content: { membership: 'join' } });
   const invite = (roomId: string, by: string, userId: string) =>
@@ -284,9 +319,9 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
     });
   }
 
-  async function handle(method: string, url: URL, device: Device, body: any, signal?: AbortSignal | null): Promise<Response> {
+  async function handle(method: string, url: URL, device: Device, body: any, signal: AbortSignal | null | undefined, fromSdk: boolean): Promise<Response> {
     const path = url.pathname.replace(/^\/_matrix\/client\/(v1|v3|r0|unstable)\//, '/');
-    requests.push({ method, path, user: device.userId, device: device.deviceId, body, at: performance.now() });
+    requests.push({ method, path, user: device.userId, device: device.deviceId, body, at: performance.now(), fromSdk });
     let m: RegExpMatchArray | null;
     if (path === '/sync') return sync(device, url, signal);
     if (path === '/account/whoami') return json(200, { user_id: device.userId, device_id: device.deviceId });
@@ -310,10 +345,19 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
     }
     if (path === '/keys/query') {
       if (queryDelayMs) await new Promise((resolve) => setTimeout(resolve, queryDelayMs));
+      if (failQuery?.(fromSdk)) return json(500, { errcode: 'M_UNKNOWN', error: 'failed' });
       const deviceKeys: Record<string, Record<string, unknown>> = {};
       for (const userId of Object.keys(body?.device_keys ?? {})) {
         deviceKeys[userId] = {};
         for (const d of devicesOf(userId)) if (d.keys) deviceKeys[userId][d.deviceId] = d.keys;
+        const real = Object.values(deviceKeys[userId])[0] as any;
+        if (userId === forgeFor && real) {
+          // A real device's keys under another id: its self-signature no longer matches.
+          const forged = JSON.parse(JSON.stringify(real));
+          forged.device_id = 'FORGED';
+          forged.keys = Object.fromEntries(Object.entries(forged.keys).map(([k, v]) => [k.replace(/:.*/, ':FORGED'), v]));
+          deviceKeys[userId].FORGED = forged;
+        }
       }
       return json(200, { device_keys: deviceKeys, failures: {}, master_keys: {}, self_signing_keys: {}, user_signing_keys: {} });
     }
@@ -367,13 +411,15 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
     if (url.pathname === '/_matrix/client/versions') {
       return json(200, { versions: ['v1.1', 'v1.5', 'v1.11', 'v1.12'], unstable_features: {} });
     }
-    const auth = new Headers(init?.headers).get('Authorization') ?? '';
+    const headers = new Headers(init?.headers);
+    const auth = headers.get('Authorization') ?? '';
     const device = devices.get(auth.replace(/^Bearer /, ''));
     if (!device) return json(401, { errcode: 'M_UNKNOWN_TOKEN', error: 'unknown token' });
     const raw = init?.body;
     const body = typeof raw === 'string' && raw ? JSON.parse(raw) : undefined;
     await new Promise((resolve) => setTimeout(resolve, 1));
-    return handle(method, url, device, body, init?.signal);
+    // matrix-js-sdk always sends `Accept: application/json`; the transport's own device query doesn't.
+    return handle(method, url, device, body, init?.signal, headers.get('Accept') === 'application/json');
   }
 
   return {
@@ -385,7 +431,17 @@ export function e2eeHomeserver(options: { serverName?: string; deviceLists?: Dev
     join,
     invite,
     leave,
+    addBadDevice,
+    setState,
     requests,
+    /** Answer `/keys/query` with a 500 when `fails(fromSdk)` says so. */
+    failKeyQueries: (fails: ((fromSdk: boolean) => boolean) | undefined) => {
+      failQuery = fails;
+    },
+    /** Make every `/keys/query` answer also list a made-up device for `userId` (a hostile homeserver). */
+    forgeDevicesFor: (userId: string | undefined) => {
+      forgeFor = userId;
+    },
     setDeviceLists: (next: DeviceListMode) => {
       mode = next;
     },

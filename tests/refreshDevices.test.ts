@@ -119,6 +119,13 @@ async function readBy(client: sdk.MatrixClient, roomId: string, body: string, ms
 const sends = () => hs.requests.filter((r) => /^\/rooms\/[^/]+\/send\//.test(r.path));
 const plaintextSends = () => sends().filter((r) => !r.path.includes('/send/m.room.encrypted/'));
 const queriesBy = (deviceId: string) => hs.requests.filter((r) => r.path === '/keys/query' && r.device === deviceId).length;
+/** To-device messages addressed to `deviceId`. */
+const toDevice = (deviceId: string) =>
+  hs.requests.filter(
+    (r) => r.path.startsWith('/sendToDevice/') && Object.values(r.body?.messages ?? {}).some((byDevice: any) => deviceId in byDevice)
+  ).length;
+/** The transport's own device checks (not the SDK's queries). */
+const gateChecks = () => hs.requests.filter((r) => r.path === '/keys/query' && !r.fromSdk).length;
 const membership = (client: sdk.MatrixClient, roomId: string, of: string) => client.getRoom(roomId)?.getMember(of)?.membership;
 
 /**
@@ -229,7 +236,145 @@ describe('refreshDevicesBeforeSend: the first message after two people share a r
   }, 60_000);
 });
 
+describe('refreshDevicesBeforeSend: devices the SDK rejects never hold a room up', () => {
+  /** Wait until the sender's client has synced everything so far. */
+  const synced = async (session: Session) => {
+    const at = hs.position();
+    await until('the sender synced', () => hs.deliveredTo(session.accessToken) >= at);
+    await new Promise((r) => setTimeout(r, 50));
+  };
+
+  it("a member's device with a garbage self-signature: the send goes out, readable on the valid device, nothing to the bad one", async () => {
+    const refusals: MatrixSendRefusal[] = [];
+    const pending: boolean[] = [];
+    const { transport, read, room, senderSession, R } = await rejoin({
+      mode: 'last-joiner',
+      senderIs: 'ana',
+      first: 'ana',
+      options: { refreshDevicesBeforeSend: { timeoutMs: 5_000, onPending: (p) => pending.push(p.pending), onSendRefused: (r) => refusals.push(r) } },
+    });
+    // On top of the reader's new, valid device (missed by the homeserver), a device with a bad signature.
+    hs.addBadDevice(R);
+    await synced(senderSession);
+    pending.length = 0;
+    const started = Date.now();
+    transport.send(room, 'first after');
+    expect(await readBy(read, room, 'first after')).toBe('first after');
+    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(refusals).toEqual([]);
+    expect(pending).toEqual([true, false]);
+    expect(toDevice('BAD')).toBe(0);
+    transport.send(room, 'and the next');
+    expect(await readBy(read, room, 'and the next')).toBe('and the next');
+    expect(toDevice('BAD')).toBe(0);
+    expect(plaintextSends()).toEqual([]);
+  }, 60_000);
+
+  it('a hostile homeserver adding a made-up device to every device list: the send goes out, readable, nothing to the made-up device', async () => {
+    const refusals: MatrixSendRefusal[] = [];
+    const { transport, read, room, R } = await rejoin({
+      mode: 'last-joiner',
+      senderIs: 'ana',
+      first: 'ana',
+      options: { refreshDevicesBeforeSend: { timeoutMs: 5_000, onSendRefused: (r) => refusals.push(r) } },
+    });
+    hs.forgeDevicesFor(R);
+    transport.send(room, 'first after');
+    expect(await readBy(read, room, 'first after')).toBe('first after');
+    expect(refusals).toEqual([]);
+    expect(toDevice('FORGED')).toBe(0);
+    expect(plaintextSends()).toEqual([]);
+  }, 60_000);
+
+  it("negative: an answer from before the check doesn't count; a device is skipped only after the SDK's own refreshed query", async () => {
+    const refusals: MatrixSendRefusal[] = [];
+    const { transport, read, room, senderSession, R } = await rejoin({
+      mode: 'spec',
+      senderIs: 'ana',
+      first: 'ana',
+      options: { refreshDevicesBeforeSend: { timeoutMs: 3_000, onSendRefused: (r) => refusals.push(r) } },
+    });
+    transport.send(room, 'warm');
+    expect(await readBy(read, room, 'warm')).toBe('warm');
+    hs.addBadDevice(R); // the sender's SDK queries (and rejects) it on its own, before any check
+    const zoe = hs.register('zoe');
+    hs.join(room, zoe); // so the next send checks again
+    await synced(senderSession);
+    // The SDK's own queries after those changes have come back.
+    await until('the SDK asked about zoe', () => hs.requests.some((r) => r.fromSdk && r.path === '/keys/query' && zoe in (r.body?.device_keys ?? {})));
+    await new Promise((r) => setTimeout(r, 600));
+    dirtyMarking = false; // the check's refresh never reaches the SDK
+    const before = sends().length;
+    transport.send(room, 'held');
+    await until('the refusal', () => refusals.length === 1, 8_000);
+    expect(sends().length).toBe(before);
+    expect(toDevice('BAD')).toBe(0);
+  }, 60_000);
+
+  it('control: without the option, the bad device changes nothing (as 3.6.0)', async () => {
+    const { transport, read, room, senderSession, R } = await rejoin({ mode: 'spec', senderIs: 'ana', first: 'ana' });
+    hs.addBadDevice(R);
+    await synced(senderSession);
+    await new Promise((r) => setTimeout(r, 400));
+    transport.send(room, 'plain');
+    expect(await readBy(read, room, 'plain')).toBe('plain');
+    expect(toDevice('BAD')).toBe(0);
+  }, 60_000);
+});
+
 describe('refreshDevicesBeforeSend: waiting, refusing and retrying', () => {
+  it("when the transport's own device query fails, nothing is sent and the send is refused with a working retry", async () => {
+    const refusals: MatrixSendRefusal[] = [];
+    const { transport, read, room } = await rejoin({
+      mode: 'last-joiner',
+      senderIs: 'ana',
+      first: 'ana',
+      options: { refreshDevicesBeforeSend: { onSendRefused: (r) => refusals.push(r) } },
+    });
+    hs.failKeyQueries((fromSdk) => !fromSdk);
+    const before = sends().length;
+    transport.send(room, 'first after');
+    await until('the refusal', () => refusals.length === 1, 5_000);
+    expect(sends().length).toBe(before);
+    hs.failKeyQueries(undefined);
+    refusals[0]!.retry();
+    expect(await readBy(read, room, 'first after')).toBe('first after');
+  }, 60_000);
+
+  it('a timeoutMs past the timer range is clamped, so the first send still goes out', async () => {
+    const refusals: MatrixSendRefusal[] = [];
+    const { transport, read, room } = await rejoin({
+      mode: 'last-joiner',
+      senderIs: 'ana',
+      first: 'ana',
+      options: { refreshDevicesBeforeSend: { timeoutMs: 3e9, onSendRefused: (r) => refusals.push(r) } },
+    });
+    transport.send(room, 'first after');
+    expect(await readBy(read, room, 'first after')).toBe('first after');
+    expect(refusals).toEqual([]);
+  }, 60_000);
+
+  it('the direct path checks the power levels again after the wait', async () => {
+    const { transport, read, room, senderSession, S } = await rejoin({
+      mode: 'last-joiner',
+      senderIs: 'sarah',
+      first: 'sarah',
+      directEncrypted: true,
+      options: { refreshDevicesBeforeSend: true },
+    });
+    hs.setQueryDelay(800);
+    const before = sends().length;
+    transport.send(room, 'locked');
+    await new Promise((r) => setTimeout(r, 100));
+    // The room turns relay-locked for the sender while the send waits.
+    hs.setState(room, hs.register('ana'), 'm.room.power_levels', { users: { [hs.register('ana')]: 100 }, users_default: 50, events_default: 100, state_default: 50 });
+    const at = hs.position();
+    await until('the sender synced', () => hs.deliveredTo(senderSession.accessToken) >= at);
+    await new Promise((r) => setTimeout(r, 3_000));
+    expect(sends().filter((r) => r.user === S).length).toBe(before === 0 ? 0 : sends().slice(0, before).filter((r) => r.user === S).length);
+    expect(await readBy(read, room, 'locked', 500)).toBe('unreadable');
+  }, 60_000);
+
   it('on timeout sends nothing, refuses with a reason and a retry, and the retry sends once the devices are known', async () => {
     const refusals: MatrixSendRefusal[] = [];
     const pending: boolean[] = [];
@@ -275,19 +420,18 @@ describe('refreshDevicesBeforeSend: waiting, refusing and retrying', () => {
   }, 60_000);
 
   it('a join during the check makes it check again before sending', async () => {
-    const download = vi.spyOn(sdk.MatrixClient.prototype, 'downloadKeysForUsers');
     const { transport, read, room, senderSession } = await rejoin({ mode: 'spec', senderIs: 'ana', first: 'ana', options: { refreshDevicesBeforeSend: true } });
     hs.setQueryDelay(500);
-    download.mockClear();
+    const checks = gateChecks();
     transport.send(room, 'first after');
-    await until('the check started', () => download.mock.calls.length === 1);
+    await until('the check started', () => gateChecks() === checks + 1);
     const zoe = hs.register('zoe');
     hs.login(zoe);
     hs.join(room, zoe);
     const joined = hs.position();
     await until('the sender synced the join', () => hs.deliveredTo(senderSession.accessToken) >= joined);
     expect(await readBy(read, room, 'first after')).toBe('first after');
-    expect(download).toHaveBeenCalledTimes(2);
+    expect(gateChecks()).toBe(checks + 2);
   }, 60_000);
 
   it('sends queued while the room is checked go out in order; each refused send gets its own refusal', async () => {
@@ -420,39 +564,35 @@ describe('refreshDevicesBeforeSend: off, or rooms it leaves alone', () => {
 
   it('control: left out, false, or not true or an object, the transport never checks devices itself (as 3.6.0)', async () => {
     for (const value of [undefined, false, 'yes', 1, null]) {
-      const download = vi.spyOn(sdk.MatrixClient.prototype, 'downloadKeysForUsers');
       marks = 0;
       const options = value === undefined ? undefined : ({ refreshDevicesBeforeSend: value } as never);
       const { transport, read, room } = await steadyRoom(options);
       transport.send(room, `hello ${String(value)}`);
       expect(await readBy(read, room, `hello ${String(value)}`)).toBe(`hello ${String(value)}`);
-      expect(download, String(value)).not.toHaveBeenCalled();
+      expect(gateChecks(), String(value)).toBe(0);
       expect(marks, String(value)).toBe(0);
       transport.stop();
-      download.mockRestore();
     }
   }, 90_000);
 
   it('option on: a room without encryption sends without checking devices', async () => {
     const pending: boolean[] = [];
-    const download = vi.spyOn(sdk.MatrixClient.prototype, 'downloadKeysForUsers');
     const { transport, room } = await steadyRoom({ refreshDevicesBeforeSend: { onPending: (p) => pending.push(p.pending) } }, false);
     const before = sends().length;
     transport.send(room, 'plain room');
     await until('the send', () => sends().length > before);
-    expect(download).not.toHaveBeenCalled();
+    expect(gateChecks()).toBe(0);
     expect(pending).toEqual([]);
   }, 60_000);
 
   it('option on: the first send of the session checks the room, and when the devices are already known it does not mark them dirty', async () => {
-    const download = vi.spyOn(sdk.MatrixClient.prototype, 'downloadKeysForUsers');
     const { transport, read, room } = await steadyRoom({ refreshDevicesBeforeSend: true });
     marks = 0;
     transport.send(room, 'warm');
     expect(await readBy(read, room, 'warm')).toBe('warm');
     transport.send(room, 'hello');
     expect(await readBy(read, room, 'hello')).toBe('hello');
-    expect(download).toHaveBeenCalledTimes(1);
+    expect(gateChecks()).toBe(1);
     expect(marks).toBe(0);
   }, 60_000);
 

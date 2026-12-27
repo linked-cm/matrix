@@ -250,21 +250,33 @@ const transport = await createMatrixMessaging(session, chat, {
   (`CryptoApi.markAllTrackedUsersAsDirty`), has the SDK query them, and waits
   until the SDK knows every listed device. Only then is the message encrypted
   and sent.
+- A device the SDK rejects never holds a room up. Examples are a device key
+  with a bad self-signature, which one `/keys/upload` can create, or a device
+  a hostile homeserver made up. Once the SDK's own refreshed query for those
+  people has come back, any device it still lacks is one it rejected. The
+  message goes to the devices the SDK accepted, and the rejected one gets
+  nothing. The transport never adds or trusts a device itself: its own
+  `/keys/query` is used only for the comparison. To tell its queries apart,
+  the SDK client is given a `fetchFn` that notes which people each of the
+  SDK's `/keys/query` requests covered. That happens only with this option.
 - Sends into a room already checked don't wait. Sends made while a room is
   checked wait too, and go out in order.
 - While sends wait, `onPending({ threadId, pending: true })` is called, then
   `pending: false` when they go out or are refused. Nothing shows as sent
   before then: the SDK's own pending echo starts only when the message is
   encrypted.
-- If the devices aren't confirmed within `timeoutMs`, nothing is sent.
+- If the devices aren't confirmed within `timeoutMs` (at most 2^31 − 1 ms;
+  larger values are clamped), nothing is sent.
   `onSendRefused` gets `{ threadId, code: 'unavailable', reason, retry }`,
   once per refused send, and `retry()` checks again and sends. Photos sent
   with `encryptedMedia` are refused through `encryptedMedia.onSendRefused`,
   with the same code and a retry. Without `onSendRefused`, the refusal is
   logged.
-- A message is never sent unencrypted. Rooms without encryption are
-  unchanged, and so is everything after `stop()`: a waiting send is dropped
-  without a refusal.
+- A message is never sent unencrypted. With a relay policy that allows
+  direct encrypted sends, the room's encryption and the person's power level
+  are checked again after the wait. Rooms without encryption are unchanged,
+  and so is everything after `stop()`: a waiting send is dropped without a
+  refusal.
 
 `true` turns it on with the defaults. Off (the default), sends are encrypted
 for the devices the SDK already knows, as in 3.6.0. `onPending` and

@@ -16,9 +16,12 @@
  * (`/keys/query`) and compares them with the devices the SDK's crypto knows.
  * When one is missing, it marks every tracked user's device list as out of
  * date (`CryptoApi.markAllTrackedUsersAsDirty`), has the SDK send its device
- * query (`CryptoApi.prepareToEncrypt`), and waits until the SDK knows them
- * all, or the timeout passes. Sends in a room that is already checked go
- * straight through.
+ * query (`CryptoApi.prepareToEncrypt`), and waits until the SDK knows them,
+ * or until the SDK's own query for those people has come back: a device still
+ * missing then is one the SDK rejected (a bad self-signature, or a device a
+ * hostile homeserver made up), and the send goes ahead without it. The gate
+ * never adds or trusts a device: it only waits. Sends in a room that is
+ * already checked go straight through.
  */
 
 /** Whether sends into a room are waiting while its devices are checked. */
@@ -52,6 +55,8 @@ export interface MatrixDeviceRefreshOptions {
 }
 
 export const DEFAULT_DEVICE_REFRESH_TIMEOUT_MS = 15_000;
+/** The longest timer `setTimeout` keeps (2^31 − 1 ms); longer timeouts are clamped to it. */
+export const MAX_DEVICE_REFRESH_TIMEOUT_MS = 2_147_483_647;
 export const DEVICES_NOT_SECURED =
   "This chat couldn't be secured for everyone's current devices in time, so the message wasn't sent.";
 
@@ -82,11 +87,50 @@ export function deviceRefreshOptions(value: unknown): MatrixDeviceRefreshOptions
 const KICK_EVERY_MS = 1_000;
 const POLL_EVERY_MS = 100;
 
+/**
+ * Watches the SDK client's own `/keys/query` requests, through the `fetchFn`
+ * given to `createClient`, so the gate knows when the SDK's refreshed device
+ * query for a person has come back. Only the SDK's requests pass through it.
+ */
+export function createKeyQueryWatch() {
+  let started = 0;
+  /** Per user, the sequence number of the latest SDK query covering them that came back. */
+  const answered = new Map<string, number>();
+  const fetchFn = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : String(input);
+    // Only the POST carries a body naming people; anything else names nobody.
+    if (!/\/keys\/query(\?|$)/.test(url)) return globalThis.fetch(input, init);
+    const sequence = ++started;
+    let users: string[] = [];
+    try {
+      users = Object.keys(JSON.parse(String(init?.body ?? '{}'))?.device_keys ?? {});
+    } catch {
+      users = [];
+    }
+    const response = await globalThis.fetch(input, init);
+    if (response.ok) {
+      for (const user of users) answered.set(user, Math.max(answered.get(user) ?? 0, sequence));
+    }
+    return response;
+  };
+  return {
+    fetchFn,
+    /** A point to compare later queries against. */
+    mark: () => started,
+    /** True once an SDK query for `userId` that started after `since` has come back. */
+    answeredSince: (userId: string, since: number) => (answered.get(userId) ?? 0) > since,
+  };
+}
+
 export function createDeviceGate(deps: {
   // The SDK client, kept structural so no SDK type reaches the published types.
   client: any;
   mxid: string;
   options: MatrixDeviceRefreshOptions;
+  /** The members' devices as the homeserver lists them (`/keys/query`, outside the SDK). */
+  listDevices: (userIds: string[]) => Promise<Record<string, Record<string, unknown>>>;
+  /** The SDK's own device queries. */
+  queries: ReturnType<typeof createKeyQueryWatch>;
   isEncrypted: (roomId: string) => boolean;
   /** A change the app may want to render (pending state). */
   changed: () => void;
@@ -94,7 +138,7 @@ export function createDeviceGate(deps: {
   const { client, mxid, options } = deps;
   const timeoutMs =
     typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-      ? options.timeoutMs
+      ? Math.min(options.timeoutMs, MAX_DEVICE_REFRESH_TIMEOUT_MS)
       : DEFAULT_DEVICE_REFRESH_TIMEOUT_MS;
   const stop = new AbortController();
   /** Rooms checked since the session started or their last join or invite. */
@@ -137,16 +181,10 @@ export function createDeviceGate(deps: {
     deps.changed();
   };
 
-  /** Devices the homeserver lists for the room's members that the SDK's crypto doesn't know. */
-  async function missingDevices(crypto: any, members: string[], listed: Record<string, Record<string, unknown>>) {
+  /** The members with a device the homeserver lists that the SDK's crypto doesn't know. */
+  async function withMissingDevices(crypto: any, members: string[], listed: Record<string, Record<string, unknown>>) {
     const known: Map<string, Map<string, unknown>> = await crypto.getUserDeviceInfo(members);
-    const missing: string[] = [];
-    for (const userId of members) {
-      for (const deviceId of Object.keys(listed[userId] ?? {})) {
-        if (!known.get(userId)?.has(deviceId)) missing.push(`${userId} ${deviceId}`);
-      }
-    }
-    return missing;
+    return members.filter((userId) => Object.keys(listed[userId] ?? {}).some((deviceId) => !known.get(userId)?.has(deviceId)));
   }
 
   /** One check of the room's devices, refreshing the SDK's when one is missing. */
@@ -157,9 +195,9 @@ export function createDeviceGate(deps: {
     const members = [
       ...new Set<string>([mxid, ...(await room.getEncryptionTargetMembers()).map((m: any) => m.userId)]),
     ];
-    const answer = await client.downloadKeysForUsers(members);
-    const listed = (answer?.device_keys ?? {}) as Record<string, Record<string, unknown>>;
-    if ((await missingDevices(crypto, members, listed)).length === 0) return;
+    const listed = await deps.listDevices(members);
+    if ((await withMissingDevices(crypto, members, listed)).length === 0) return;
+    const since = deps.queries.mark();
     await crypto.markAllTrackedUsersAsDirty();
     let kicked = 0;
     // `pause` rejects once the transport stops, which ends the loop.
@@ -169,7 +207,15 @@ export function createDeviceGate(deps: {
         crypto.prepareToEncrypt(room);
         kicked = Date.now();
       }
-      if ((await missingDevices(crypto, members, listed)).length === 0) return;
+      const missing = await withMissingDevices(crypto, members, listed);
+      if (missing.length === 0) return;
+      // The SDK has asked about them since the refresh and has its answer: the
+      // devices still missing are ones it rejected, which get nothing. (Reading
+      // the devices again waits for the SDK to finish storing that answer.)
+      if (missing.every((userId) => deps.queries.answeredSince(userId, since))) {
+        await crypto.getUserDeviceInfo(missing);
+        return;
+      }
       if (Date.now() >= deadline) throw new DevicesNotSecured();
       await pause(POLL_EVERY_MS);
     }
