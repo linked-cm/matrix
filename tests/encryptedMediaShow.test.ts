@@ -2,6 +2,7 @@ import { resolveObjectURL } from 'node:buffer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as sdk from 'matrix-js-sdk';
 import { encryptAttachment } from '../src/attachment.js';
+import { jpeg } from './imageFixtures.js';
 import {
   createMatrixMessaging,
   type MatrixEncryptedMediaOptions,
@@ -26,7 +27,7 @@ const NS = {
   botUserIds: [RELAY],
 };
 const ROOM = '!secret:chat.example.org';
-const PHOTO = new Uint8Array(Array.from({ length: 3000 }, (_, i) => (i * 7) % 256));
+const PHOTO = jpeg(640, 480, 3000);
 const DOWNLOAD = `${HS}/_matrix/client/v1/media/download/hs.test/cipher`;
 const LEGACY = `${HS}/_matrix/media/v3/download/hs.test/cipher`;
 
@@ -59,8 +60,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function photoEvent(overrides: Record<string, unknown> = {}, mutateCipher?: (c: Uint8Array) => void) {
-  const { ciphertext, file } = await encryptAttachment(PHOTO);
+async function photoEvent(
+  overrides: Record<string, unknown> = {},
+  mutateCipher?: (c: Uint8Array) => void,
+  plaintext: Uint8Array = PHOTO
+) {
+  const { ciphertext, file } = await encryptAttachment(plaintext);
   const bytes = new Uint8Array(ciphertext);
   mutateCipher?.(bytes);
   served.set(DOWNLOAD, () => new Response(bytes.slice(0), { status: 200 }));
@@ -75,12 +80,14 @@ async function photoEvent(overrides: Record<string, unknown> = {}, mutateCipher?
   return { content, file, bytes };
 }
 
-async function open(content: Record<string, unknown>, options?: MatrixMessagingOptions) {
+async function open(content: Record<string, unknown>, options?: MatrixMessagingOptions, encrypted = true) {
   const client = sdk.createClient({ baseUrl: HS, userId: ME, accessToken: 'tok-me', deviceId: 'D' });
   const room = new sdk.Room(ROOM, client, ME);
   room.currentState.setStateEvents([
     new sdk.MatrixEvent({ type: 'org.example.room', state_key: '', sender: RELAY, room_id: ROOM, event_id: '$marker', content: { tier: 'personal' } }),
-    new sdk.MatrixEvent({ type: 'm.room.encryption', state_key: '', sender: RELAY, room_id: ROOM, event_id: '$enc', content: { algorithm: 'm.megolm.v1.aes-sha2' } }),
+    ...(encrypted
+      ? [new sdk.MatrixEvent({ type: 'm.room.encryption', state_key: '', sender: RELAY, room_id: ROOM, event_id: '$enc', content: { algorithm: 'm.megolm.v1.aes-sha2' } })]
+      : []),
   ]);
   const mapper = client.getEventMapper();
   await room.addLiveEvents(
@@ -95,7 +102,14 @@ async function open(content: Record<string, unknown>, options?: MatrixMessagingO
   );
   transport.mutate(() => {});
   const message = () => transport.messages(ROOM).find((m) => m.id === '$photo');
-  return { transport, message };
+  const redact = async () => {
+    await room.addLiveEvents(
+      [mapper({ event_id: '$redact', room_id: ROOM, sender: ALICE, type: 'm.room.redaction', redacts: '$photo', origin_server_ts: 2, content: { redacts: '$photo' } } as never)],
+      { addToState: false } as never
+    );
+    transport.mutate(() => {});
+  };
+  return { transport, message, redact };
 }
 
 const withHooks = (extra: Partial<MatrixEncryptedMediaOptions> = {}): MatrixMessagingOptions => ({
@@ -177,6 +191,193 @@ describe('encryptedMedia show', () => {
     transport.stop();
   });
 
+  it('in an encrypted room, never shows a plain url photo or file, and never asks verify about it', async () => {
+    const plain = { msgtype: 'm.image', body: 'plain.jpg', url: 'mxc://hs.test/plain', info: { mimetype: 'image/jpeg', size: 10 } };
+    const both = { ...(await photoEvent()).content, url: 'mxc://hs.test/plain' };
+    const fileUrl = { msgtype: 'm.file', body: 'doc.pdf', url: 'mxc://hs.test/doc', info: { mimetype: 'application/pdf' } };
+    const encryptedFile = { ...(await photoEvent()).content, msgtype: 'm.file', body: 'doc.pdf' };
+    const bare = { msgtype: 'm.image', body: 'bare.jpg' };
+    for (const [name, content] of [
+      ['plain url', plain],
+      ['url and file', both],
+      ['m.file with url', fileUrl],
+      ['encrypted m.file', encryptedFile],
+      ['m.image with neither', bare],
+    ] as const) {
+      requests = [];
+      const verify = vi.fn(async () => ({ ok: true as const }));
+      const { transport, message } = await open(content, withHooks({ verify }));
+      expect(message()!.media, name).toBeUndefined();
+      expect(message()!.text, name).toBe('Not shown: unsupported: Only end-to-end encrypted photos are shown here.');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(verify, name).not.toHaveBeenCalled();
+      expect(requests.filter((r) => r.url.includes('/media/')), name).toEqual([]);
+      transport.stop();
+    }
+  });
+
+  it('in an encrypted room without placeholderText, a refused plain photo shows its file name and no media', async () => {
+    const plain = { msgtype: 'm.image', body: 'plain.jpg', url: 'mxc://hs.test/plain', info: { mimetype: 'image/jpeg', size: 10 } };
+    const { transport, message } = await open(plain, { encryptedMedia: { upload: async () => ({ ok: false, reason: 'x' }) } });
+    expect(message()!.media).toBeUndefined();
+    expect(message()!.text).toBe('plain.jpg');
+    transport.stop();
+  });
+
+  it('control: the same plain photos and files in an unencrypted room project as before, with the option on', async () => {
+    const plain = { msgtype: 'm.image', body: 'plain.jpg', url: 'mxc://hs.test/plain', info: { mimetype: 'image/jpeg', size: 10 } };
+    const fileUrl = { msgtype: 'm.file', body: 'doc.pdf', url: 'mxc://hs.test/doc', info: { mimetype: 'application/pdf' } };
+    for (const content of [plain, fileUrl]) {
+      const without = await open(content, undefined, false);
+      const before = without.message();
+      without.transport.stop();
+      const withOption = await open(content, withHooks(), false);
+      expect(withOption.message()).toEqual(before);
+      expect(before!.media?.url).toMatch(/^http:\/\/hs\.test\/_matrix\/media\/v3\/download\//);
+      withOption.transport.stop();
+    }
+  });
+
+  it('revokes the object URL when the photo is redacted', async () => {
+    const { content } = await photoEvent();
+    const { transport, message, redact } = await open(content, withHooks());
+    await vi.waitFor(() => expect(message()!.media).toBeDefined());
+    const url = message()!.media!.url;
+    expect(await blobText(url)).toEqual(PHOTO);
+    await redact();
+    expect(message()).toBeUndefined();
+    expect(await blobText(url)).toBeUndefined();
+    transport.stop();
+  });
+
+  it('control: a photo that stays in the projection keeps its object URL across reprojections', async () => {
+    const { content } = await photoEvent();
+    const { transport, message } = await open(content, withHooks());
+    await vi.waitFor(() => expect(message()!.media).toBeDefined());
+    const url = message()!.media!.url;
+    transport.mutate(() => {});
+    transport.mutate(() => {});
+    expect(message()!.media!.url).toBe(url);
+    expect(await blobText(url)).toEqual(PHOTO);
+    transport.stop();
+  });
+
+  it('a photo redacted while it downloads never gets an object URL', async () => {
+    const { content, bytes } = await photoEvent();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    served.set(DOWNLOAD, () => new Response(new ReadableStream({ async start(c) { await gate; c.enqueue(bytes.slice(0)); c.close(); } }), { status: 200 }));
+    const create = vi.spyOn(URL, 'createObjectURL');
+    const { transport, message, redact } = await open(content, withHooks());
+    await vi.waitFor(() => expect(requests.some((r) => r.url === DOWNLOAD)).toBe(true));
+    await redact();
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(message()).toBeUndefined();
+    expect(create).not.toHaveBeenCalled();
+    transport.stop();
+  });
+
+  it('stops reading a download once it passes maxBytes, with no Content-Length', async () => {
+    const { content } = await photoEvent({ info: { mimetype: 'image/jpeg' } });
+    let pulled = 0;
+    const chunk = new Uint8Array(64 * 1024);
+    served.set(
+      DOWNLOAD,
+      () =>
+        new Response(
+          new ReadableStream({
+            pull(c) {
+              if (pulled >= 4 * 1024 * 1024) return c.close();
+              pulled += chunk.byteLength;
+              c.enqueue(chunk);
+            },
+          }),
+          { status: 200 }
+        )
+    );
+    const { transport, message } = await open(content, withHooks({ maxBytes: 10_000 }));
+    await vi.waitFor(() => expect(message()!.text).toMatch(/^Not shown: unsupported: /));
+    expect(pulled).toBeLessThanOrEqual(10_000 + 2 * chunk.byteLength);
+    transport.stop();
+  });
+
+  it("refuses a photo whose own header has too many pixels, whatever info says, and one whose info declares too many before downloading", async () => {
+    const bomb = await photoEvent({ info: { mimetype: 'image/jpeg', w: 10, h: 10 } }, undefined, jpeg(5000, 5000, 600));
+    const first = await open(bomb.content, withHooks());
+    await vi.waitFor(() => expect(first.message()!.text).toMatch(/^Not shown: unsupported: /));
+    expect(requests.some((r) => r.url === DOWNLOAD)).toBe(true);
+    first.transport.stop();
+
+    requests = [];
+    const declared = await photoEvent({ info: { mimetype: 'image/jpeg', w: 5000, h: 5000 } });
+    const second = await open(declared.content, withHooks());
+    await vi.waitFor(() => expect(second.message()!.text).toMatch(/^Not shown: unsupported: /));
+    expect(requests.filter((r) => r.url.includes('/media/'))).toEqual([]);
+    second.transport.stop();
+
+    requests = [];
+    const unreadable = await photoEvent({}, undefined, new Uint8Array(3000).fill(7));
+    const third = await open(unreadable.content, withHooks());
+    await vi.waitFor(() => expect(third.message()!.text).toMatch(/^Not shown: unsupported: /));
+    third.transport.stop();
+  });
+
+  it('control: a photo at exactly maxPixels is shown', async () => {
+    const { content } = await photoEvent();
+    const { transport, message } = await open(content, withHooks({ maxPixels: 640 * 480 }));
+    await vi.waitFor(() => expect(message()!.media).toBeDefined());
+    transport.stop();
+  });
+
+  it('rejects a verify that is not a function, so the check is never skipped', async () => {
+    const { content } = await photoEvent();
+    for (const verify of [{}, 'x', 1, true, null]) {
+      await expect(open(content, withHooks({ verify: verify as never })), String(verify)).rejects.toThrow(
+        'encryptedMedia.verify must be a function'
+      );
+    }
+  });
+
+  it('an unavailable photo can be retried; refused ones cannot', async () => {
+    const { content, bytes } = await photoEvent();
+    served.set(DOWNLOAD, () => new Response('', { status: 500 }));
+    const statuses: any[] = [];
+    const { transport, message } = await open(
+      content,
+      withHooks({
+        placeholderText: (status) => {
+          statuses.push(status);
+          return status.state === 'loading' ? 'Loading photo…' : `Not shown: ${status.refusal.code}`;
+        },
+      })
+    );
+    await vi.waitFor(() => expect(message()!.text).toBe('Not shown: unavailable'));
+    const refusal = statuses.filter((s) => s.state === 'refused').pop().refusal;
+    expect(typeof refusal.retry).toBe('function');
+    served.set(DOWNLOAD, () => new Response(bytes.slice(0), { status: 200 }));
+    refusal.retry();
+    await vi.waitFor(() => expect(message()!.media).toBeDefined());
+    expect(await blobText(message()!.media!.url)).toEqual(PHOTO);
+    transport.stop();
+
+    const refusedStatuses: any[] = [];
+    const again = await photoEvent();
+    const second = await open(
+      again.content,
+      withHooks({
+        verify: async () => ({ ok: false, reason: 'no' }),
+        placeholderText: (status) => {
+          refusedStatuses.push(status);
+          return status.state;
+        },
+      })
+    );
+    await vi.waitFor(() => expect(second.message()!.text).toBe('refused'));
+    expect(refusedStatuses.filter((s) => s.state === 'refused').pop().refusal.retry).toBeUndefined();
+    second.transport.stop();
+  });
+
   it('fails closed on every broken step', async () => {
     const cases: Array<[string, () => Promise<Record<string, unknown>>, Partial<MatrixEncryptedMediaOptions>, string]> = [
       ['changed byte', async () => (await photoEvent({}, (c) => { c[5] ^= 1; })).content, {}, 'invalid'],
@@ -225,7 +426,7 @@ describe('encryptedMedia show', () => {
     const content = { msgtype: 'm.image', body: 'plain.jpg', url: 'mxc://hs.test/plain', info: { mimetype: 'image/jpeg', size: 10 } };
     const seen: unknown[] = [];
     for (const options of [undefined, withHooks()]) {
-      const { transport, message } = await open(content, options);
+      const { transport, message } = await open(content, options, false);
       await new Promise((resolve) => setTimeout(resolve, 20));
       seen.push(message());
       transport.stop();

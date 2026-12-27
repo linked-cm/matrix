@@ -228,12 +228,13 @@ through the hooks. Message text never does.
 ```ts
 const transport = await createMatrixMessaging(session, chat, {
   encryptedMedia: {
-    // The photo is already encrypted on the device. Send the ciphertext to the app's own
-    // route; that server checks it and uploads it.
-    upload: async ({ ciphertext, file, upload }, { signal, mxid }) => {
+    // The photo is already encrypted on the device. Send the ciphertext, and its key
+    // sealed for the scanner, to the app's own route; that server checks it and uploads it.
+    // Nothing else goes in: no file name, no person or room ids.
+    upload: async ({ ciphertext, file }, { signal }) => {
       const res = await fetch('/api/chat/media/encrypted', {
         method: 'POST',
-        body: await sealForScanner(ciphertext, file, upload), // the app's own envelope
+        body: await sealForScanner(ciphertext, file.key, file.iv), // the app's own envelope
         signal,
       });
       if (!res.ok) return { ok: false, reason: 'This photo was not sent.' };
@@ -245,20 +246,37 @@ const transport = await createMatrixMessaging(session, chat, {
       (await checkReceipt(content['org.example.scan_receipt'], file, ciphertextSha256))
         ? { ok: true }
         : { ok: false, reason: "This photo couldn't be checked, so it isn't shown." },
-    onSendRefused: ({ threadId, code, reason }) => showComposerError(threadId, reason),
+    onSendRefused: ({ threadId, reason, retry }) => showComposerError(threadId, reason, retry),
     placeholderText: (status) =>
       status.state === 'loading' ? 'Loading photo…' : status.refusal.reason,
+    // status.refusal.retry, when set, is the "Try again" for a received photo.
   },
 });
 ```
 
 **Sending.**
 
+- Photos are sent only end to end encrypted: by this client, with Megolm,
+  never through the relay route. With a relay policy (`session.enforcement`),
+  that needs `allowDirectEncryptedRooms: true` and the person at the room's
+  post level; the SDK must also see the room as encrypted. Otherwise nothing
+  is encrypted or uploaded, and `onSendRefused` gets `unsupported`. The check
+  runs again after the upload, before the send.
+- The photo's dimensions are read from its own header. A photo the header
+  can't be read from, or with more than `maxPixels` (default 4096 × 4096),
+  is refused as `unsupported`.
 - The photo is encrypted on the device with a fresh key and iv.
 - `upload` gets the ciphertext, the `file` draft (`key`, `iv`, `hashes.sha256`
   and `v`, with no `url`), and the app's upload object as passed to
   `sendMedia`. Extra fields the app put on that object pass through, for
   example digests of the original file.
+- What leaves the device is the app's choice. The upload object holds the
+  file name, and the hook's second argument holds the person's ids: keep
+  them out of anything sent to a scanner, as in the example, and have the
+  app's server drop the request's IP and session before scanning.
+- The package doesn't strip EXIF or other metadata (camera, time, GPS) from
+  the photo: it encrypts the bytes it is given. To strip it, re-encode the
+  photo on the device (for example through a canvas) before `sendMedia`.
 - It answers `{ ok: true, url, content? }` with the mxc URL it uploaded the
   ciphertext to. The transport then sends `m.image` with
   `file: { ...draft, url }` and `info`. `content` adds fields to the event,
@@ -271,28 +289,53 @@ const transport = await createMatrixMessaging(session, chat, {
   - A throw, a rejection, no answer within `timeoutMs` (default 60 s), or
     encryption not ready: `unavailable`.
   - A malformed answer, or an answer without an mxc URL: `invalid`.
-  - Not a photo of an allowed type, or larger than `maxBytes` (default
-    16 MiB): `unsupported`.
+  - Not a photo of an allowed type, larger than `maxBytes` (default
+    16 MiB) or `maxPixels`, or a room that can't send it end to end:
+    `unsupported`.
   - A failed send after the upload: `send-failed`.
+- `unavailable` and `send-failed` refusals carry `retry()`, which sends the
+  same photo again with a fresh key. The others need a person, not a retry,
+  so the app offers its own help path for them.
 - The second argument is `{ signal, mxid, deviceId }`. `signal` aborts on
-  timeout and on `stop()`. A stopped transport sends nothing.
+  timeout and on `stop()`. A stopped transport sends nothing and calls no
+  hook, including `retry()` after `stop()`.
 
 **Showing.**
 
+- In an encrypted room, only an `m.image` with an encrypted `file` and no
+  `url` is shown. An `m.image` or `m.file` with a plain `url` (with or
+  without a `file`), or any other attachment, is never shown or downloaded,
+  and gets the placeholder with `unsupported`.
+- A photo whose `info` declares more than `maxBytes` or `maxPixels` is
+  refused before downloading.
 - The ciphertext is downloaded with the session's access token, from the
-  authenticated media path, falling back to the legacy one.
+  authenticated media path, falling back to the legacy one. The download
+  stops once it passes `maxBytes`, whatever the server's `Content-Length`.
 - Its SHA-256 must equal the event's `hashes.sha256`.
 - `verify` (optional) is then asked with the event's content, the file and
   the ciphertext's hash. Only `{ ok: true }` lets the photo through.
-- The photo is decrypted into an object URL in `media.url`.
+- The photo is decrypted, and its own header must give no more than
+  `maxPixels`, whatever `info` said. It is then shown as an object URL in
+  `media.url`.
 - Until then, and when any step fails, the message has no `media`. Its text
   is `placeholderText({ state: 'loading' })` or
   `placeholderText({ state: 'refused', refusal })`. Without `placeholderText`
-  it stays as before: the file name.
-- `stop()` revokes the object URLs.
+  it is the file name, as before.
+- An `unavailable` refusal (a failed or timed-out download, for example)
+  carries `refusal.retry()`, which downloads and checks the photo again.
+  The other codes have none.
+- A redacted photo, or one no longer in the projection, has its object URL
+  revoked, and so has every photo on `stop()`.
+- `v1` attachments are refused as `invalid`. Their iv's counter half need not
+  start at zero, so a file can cross the 64-bit counter wrap, where clients
+  disagree on whether the counter carries into the nonce. `v2`, which every
+  current client sends, starts at zero; like Element, the transport uses a
+  64-bit counter that wraps without carrying.
 
-`encryptedMedia.upload` must be a function. An object without one rejects
-`createMatrixMessaging`. Unencrypted rooms are unchanged. Thumbnails, and files
+`encryptedMedia.upload` must be a function, and `verify`, `onSendRefused` and
+`placeholderText`, when given, must be functions too: anything else rejects
+`createMatrixMessaging`, so a check is never skipped by mistake. Unencrypted
+rooms are unchanged. Thumbnails, and files
 other than photos, are not sent in encrypted rooms. The attachment helpers
 (`encryptAttachment`, `decryptAttachment`) are exported from
 `@linked.cm/matrix/attachment` for servers and tests.

@@ -65,6 +65,41 @@ describe('decryptAttachment', () => {
     expect(new Uint8Array(await decryptAttachment(ciphertext, file))).toEqual(PLAIN);
   });
 
+  it('wraps the 64-bit counter without carrying into the nonce, as the spec and Element do', async () => {
+    // A counter half of 0xff…fe: the third block wraps it to 0 while the nonce half stays.
+    const key = Buffer.alloc(32, 3);
+    const nonce = Buffer.from('0102030405060708', 'hex');
+    const iv = Buffer.concat([nonce, Buffer.from('fffffffffffffffe', 'hex')]);
+    const plain = Buffer.from(PLAIN.subarray(0, 16 * 5));
+    // Reference keystream: AES-256-ECB over nonce ‖ (counter + i mod 2^64).
+    const ecb = createCipheriv('aes-256-ecb', key, null);
+    ecb.setAutoPadding(false);
+    const blocks: Buffer[] = [];
+    for (let i = 0n; i < 5n; i += 1n) {
+      const counter = Buffer.alloc(8);
+      counter.writeBigUInt64BE((0xfffffffffffffffen + i) % (1n << 64n));
+      blocks.push(Buffer.concat([nonce, counter]));
+    }
+    const stream = ecb.update(Buffer.concat(blocks));
+    const wrapped = Buffer.from(plain.map((byte, i) => byte ^ stream[i]!));
+    const fileFor = (ciphertext: Buffer) => ({
+      key: { kty: 'oct' as const, key_ops: ['encrypt', 'decrypt'], alg: 'A256CTR' as const, k: key.toString('base64url'), ext: true as const },
+      iv: unpadded(iv),
+      hashes: { sha256: unpadded(createHash('sha256').update(ciphertext).digest()) },
+      v: 'v2' as const,
+    });
+    expect(Buffer.from(await decryptAttachment(wrapped, fileFor(wrapped))).equals(plain)).toBe(true);
+
+    // Control: a 128-bit counter (OpenSSL's CTR) carries into the nonce, so after the wrap it differs.
+    const carry = createCipheriv('aes-256-ctr', key, iv);
+    const carried = Buffer.concat([carry.update(plain), carry.final()]);
+    expect(carried.subarray(0, 32).equals(wrapped.subarray(0, 32))).toBe(true);
+    expect(carried.subarray(32).equals(wrapped.subarray(32))).toBe(false);
+    const misread = Buffer.from(await decryptAttachment(carried, fileFor(carried)));
+    expect(misread.subarray(0, 32).equals(plain.subarray(0, 32))).toBe(true);
+    expect(misread.subarray(32).equals(plain.subarray(32))).toBe(false);
+  });
+
   it('refuses a changed byte, another key, v1, a key without decrypt, and a short iv', async () => {
     const { ciphertext, file } = await encryptAttachment(PLAIN);
     const changed = new Uint8Array(ciphertext.slice(0));

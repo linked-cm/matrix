@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as sdk from 'matrix-js-sdk';
 import { decryptAttachment } from '../src/attachment.js';
+import { jpeg } from './imageFixtures.js';
+import { callHook, prepareEncryptedPhoto } from '../src/encryptedMedia.js';
 import {
   createMatrixMessaging,
   type MatrixEncryptedMediaOptions,
@@ -26,7 +28,7 @@ const NS = {
 };
 const SECRET = '!secret:chat.example.org';
 const OPEN = '!open:chat.example.org';
-const PHOTO = new Uint8Array(Array.from({ length: 4096 }, (_, i) => i % 251));
+const PHOTO = jpeg(640, 480, 4096);
 const photo = (extra: Record<string, unknown> = {}) => ({
   kind: 'image' as const,
   blob: new Blob([PHOTO], { type: 'image/jpeg' }),
@@ -42,11 +44,14 @@ let cryptoAvailable = true;
 let sendEvent: ReturnType<typeof vi.fn>;
 let uploadContent: ReturnType<typeof vi.fn>;
 let warnings: string[] = [];
+let fetches: Array<{ url: string; body?: string }> = [];
+let sdkSaysEncrypted: boolean | undefined;
 
-function room(client: sdk.MatrixClient, id: string, encrypted: boolean) {
+function room(client: sdk.MatrixClient, id: string, encrypted: boolean, myLevel = 50) {
   const r = new sdk.Room(id, client, ME);
   r.currentState.setStateEvents([
     new sdk.MatrixEvent({ type: 'org.example.room', state_key: '', sender: RELAY, room_id: id, event_id: `$m${id}`, content: { tier: 'personal' } }),
+    new sdk.MatrixEvent({ type: 'm.room.power_levels', state_key: '', sender: RELAY, room_id: id, event_id: `$p${id}`, content: { users: { [RELAY]: 100, [ME]: myLevel }, events_default: 50, users_default: 0 } }),
     ...(encrypted
       ? [new sdk.MatrixEvent({ type: 'm.room.encryption', state_key: '', sender: RELAY, room_id: id, event_id: `$e${id}`, content: { algorithm: 'm.megolm.v1.aes-sha2' } })]
       : []),
@@ -56,8 +61,20 @@ function room(client: sdk.MatrixClient, id: string, encrypted: boolean) {
 
 beforeEach(() => {
   cryptoAvailable = true;
+  sdkSaysEncrypted = undefined;
   warnings = [];
-  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
+  fetches = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      fetches.push({ url: String(input instanceof Request ? input.url : input), body: init?.body as string | undefined });
+      return new Response('{"event_id":"$relayed"}', { status: 200 });
+    })
+  );
+  vi.spyOn(sdk.MatrixClient.prototype, 'getRoom').mockImplementation((id: string | undefined) => rooms.find((r) => r.roomId === id) ?? null);
+  (sdk.MatrixClient.prototype as any).isRoomEncrypted = function (id: string) {
+    return sdkSaysEncrypted ?? rooms.find((r) => r.roomId === id)?.currentState.getStateEvents('m.room.encryption', '') != null;
+  };
   vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
     warnings.push(args.map(String).join(' '));
   });
@@ -73,15 +90,33 @@ beforeEach(() => {
   vi.spyOn(sdk.MatrixClient.prototype, 'uploadContent').mockImplementation(uploadContent as never);
 });
 afterEach(() => {
+  delete (sdk.MatrixClient.prototype as any).isRoomEncrypted;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
-async function open(options?: MatrixMessagingOptions) {
+const ENFORCED = (allowDirectEncryptedRooms: boolean) => ({
+  mode: 'relay' as const,
+  policyId: 'p1',
+  sendRoute: '/api/matrix/send',
+  allowDirectEncryptedRooms,
+});
+
+async function open(
+  options?: MatrixMessagingOptions,
+  setup: { enforcement?: ReturnType<typeof ENFORCED>; myLevel?: number } = {}
+) {
   const client = sdk.createClient({ baseUrl: HS, userId: ME, accessToken: 't', deviceId: 'D' });
-  rooms = [room(client, SECRET, true), room(client, OPEN, false)];
+  rooms = [room(client, SECRET, true, setup.myLevel), room(client, OPEN, false, setup.myLevel)];
   const transport = await createMatrixMessaging(
-    { webId: 'https://id.example/me', mxid: ME, accessToken: 't', deviceId: 'D', homeserverUrl: HS },
+    {
+      webId: 'https://id.example/me',
+      mxid: ME,
+      accessToken: 't',
+      deviceId: 'D',
+      homeserverUrl: HS,
+      ...(setup.enforcement ? { enforcement: setup.enforcement } : {}),
+    },
     NS,
     options
   );
@@ -191,12 +226,16 @@ describe('encryptedMedia send', () => {
   });
 
   it('refuses files, other types and oversize photos before calling the hook', async () => {
-    for (const [name, upload] of [
-      ['file', photo({ kind: 'file' })],
-      ['svg', photo({ mimeType: 'image/svg+xml' })],
-      ['too big', photo()],
+    for (const [name, upload, extra] of [
+      ['file', photo({ kind: 'file' }), {}],
+      ['svg', photo({ mimeType: 'image/svg+xml' }), {}],
+      ['too big', photo(), { maxBytes: 100 }],
+      ['too many pixels (default cap)', photo({ blob: new Blob([jpeg(5000, 5000, 600)]) }), {}],
+      ['too many pixels (maxPixels)', photo(), { maxPixels: 640 * 479 }],
+      ['no readable header', photo({ blob: new Blob([new Uint8Array(4096).fill(7)]) }), {}],
+      ['header of another type', photo({ mimeType: 'image/png' }), {}],
     ] as const) {
-      const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }), name === 'too big' ? { maxBytes: 100 } : {});
+      const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }), extra as Partial<MatrixEncryptedMediaOptions>);
       const transport = await open(h.options);
       transport.sendMedia!(SECRET, upload as never);
       await vi.waitFor(() => expect(h.refusals, name).toHaveLength(1));
@@ -247,11 +286,224 @@ describe('encryptedMedia send', () => {
     expect(h.refusals).toEqual([]);
   });
 
-  it('rejects an encryptedMedia object without an upload function', async () => {
-    await expect(open({ encryptedMedia: {} as never })).rejects.toThrow('encryptedMedia.upload must be a function');
-    await expect(open({ encryptedMedia: { upload: 'x' } as never })).rejects.toThrow('encryptedMedia.upload must be a function');
+  it('control: a photo at exactly maxPixels is sent', async () => {
+    const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }), { maxPixels: 640 * 480 });
+    const transport = await open(h.options);
+    transport.sendMedia!(SECRET, photo());
+    await vi.waitFor(() => expect(sendEvent).toHaveBeenCalledTimes(1));
+    expect(h.refusals).toEqual([]);
+    transport.stop();
   });
 
+  it('rejects an encryptedMedia object whose hooks are not functions', async () => {
+    const upload = async () => ({ ok: true as const, url: 'mxc://hs.test/c' });
+    await expect(open({ encryptedMedia: {} as never })).rejects.toThrow('encryptedMedia.upload must be a function');
+    await expect(open({ encryptedMedia: { upload: 'x' } as never })).rejects.toThrow('encryptedMedia.upload must be a function');
+    for (const hook of ['verify', 'onSendRefused', 'placeholderText']) {
+      for (const value of [{}, 'x', 1, true, null]) {
+        await expect(open({ encryptedMedia: { upload, [hook]: value } as never }), `${hook}=${String(value)}`).rejects.toThrow(
+          `encryptedMedia.${hook} must be a function`
+        );
+      }
+    }
+  });
+
+  it('control: hooks that are functions, or left out, are accepted', async () => {
+    const upload = async () => ({ ok: true as const, url: 'mxc://hs.test/c' });
+    for (const encryptedMedia of [
+      { upload },
+      { upload, verify: () => ({ ok: true as const }), onSendRefused: () => {}, placeholderText: () => 'x' },
+      { upload, verify: undefined, onSendRefused: undefined, placeholderText: undefined },
+    ]) {
+      const transport = await open({ encryptedMedia });
+      transport.stop();
+    }
+  });
+
+  it('sendMedia after stop() never reads the photo, checks crypto or calls the upload hook', async () => {
+    const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }));
+    const transport = await open(h.options);
+    transport.stop();
+    const blob = new Blob([PHOTO], { type: 'image/jpeg' });
+    const read = vi.spyOn(blob, 'arrayBuffer');
+    const crypto = vi.mocked(sdk.MatrixClient.prototype.getCrypto);
+    const checks = crypto.mock.calls.length;
+    transport.sendMedia!(SECRET, photo({ blob }));
+    await settle();
+    expect(crypto.mock.calls.length).toBe(checks);
+    expect(read).not.toHaveBeenCalled();
+    expect(h.upload).not.toHaveBeenCalled();
+    expect(sendEvent).not.toHaveBeenCalled();
+    expect(h.refusals).toEqual([]);
+  });
+
+  it('a hook is never started once the stop signal has fired', async () => {
+    const stop = new AbortController();
+    stop.abort();
+    const run = vi.fn(async () => 'x');
+    await expect(callHook(run, stop.signal, 1000)).rejects.toMatchObject({ code: 'unavailable' });
+    expect(run).not.toHaveBeenCalled();
+
+    const blob = new Blob([PHOTO], { type: 'image/jpeg' });
+    const read = vi.spyOn(blob, 'arrayBuffer');
+    const upload = vi.fn(async () => ({ ok: true as const, url: 'mxc://hs.test/c' }));
+    await expect(
+      prepareEncryptedPhoto(SECRET, photo({ blob }) as never, { upload }, { mxid: ME, deviceId: 'D', stopSignal: stop.signal })
+    ).rejects.toMatchObject({ code: 'unavailable' });
+    expect(read).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('control: with the stop signal not fired, the hook runs', async () => {
+    const run = vi.fn(async () => 'x');
+    await expect(callHook(run, new AbortController().signal, 1000)).resolves.toBe('x');
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('encryptedMedia sends only end to end', () => {
+  it('a relay-locked room without direct encrypted sends refuses, and nothing reaches the relay or the hook', async () => {
+    for (const [name, setup] of [
+      ['relay policy without direct encrypted sends', { enforcement: ENFORCED(false) }],
+      ['direct sends allowed, but below the post level', { enforcement: ENFORCED(true), myLevel: 0 }],
+      ['relay policy without direct sends, below the post level', { enforcement: ENFORCED(false), myLevel: 0 }],
+    ] as const) {
+      fetches = [];
+      sendEvent.mockClear();
+      const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }));
+      const transport = await open(h.options, setup);
+      transport.sendMedia!(SECRET, photo());
+      await vi.waitFor(() => expect(h.refusals, name).toHaveLength(1));
+      expect((h.refusals[0] as any).code, name).toBe('unsupported');
+      expect((h.refusals[0] as any).reason, name).toMatch(/end-to-end encrypted/);
+      expect((h.refusals[0] as any).retry, name).toBeUndefined();
+      expect(h.upload, name).not.toHaveBeenCalled();
+      expect(sendEvent, name).not.toHaveBeenCalled();
+      expect(fetches.filter((f) => f.url.includes('/api/matrix/send')), name).toEqual([]);
+      transport.stop();
+    }
+  });
+
+  it('refuses when the SDK does not see the room as encrypted', async () => {
+    sdkSaysEncrypted = false;
+    const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }));
+    const transport = await open(h.options);
+    transport.sendMedia!(SECRET, photo());
+    await vi.waitFor(() => expect(h.refusals).toHaveLength(1));
+    expect((h.refusals[0] as any).code).toBe('unsupported');
+    expect(h.upload).not.toHaveBeenCalled();
+    transport.stop();
+  });
+
+  it('refuses after the upload if the room stopped being sendable end to end meanwhile', async () => {
+    let release!: () => void;
+    const h = hooks(async () => {
+      await new Promise<void>((resolve) => (release = resolve));
+      return { ok: true, url: 'mxc://hs.test/c' };
+    });
+    const transport = await open(h.options);
+    transport.sendMedia!(SECRET, photo());
+    await vi.waitFor(() => expect(h.upload).toHaveBeenCalledTimes(1));
+    sdkSaysEncrypted = false;
+    release();
+    await vi.waitFor(() => expect(h.refusals).toHaveLength(1));
+    expect((h.refusals[0] as any).code).toBe('unsupported');
+    expect(sendEvent).not.toHaveBeenCalled();
+    expect(fetches.filter((f) => f.url.includes('/api/matrix/send'))).toEqual([]);
+    transport.stop();
+  });
+
+  it('control: with direct encrypted sends allowed at post level, or no relay policy, the client sends it with Megolm', async () => {
+    for (const [name, setup] of [
+      ['relay policy, direct encrypted sends allowed', { enforcement: ENFORCED(true) }],
+      ['no relay policy', {}],
+    ] as const) {
+      fetches = [];
+      sendEvent.mockClear();
+      const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }));
+      const transport = await open(h.options, setup);
+      transport.sendMedia!(SECRET, photo());
+      await vi.waitFor(() => expect(sendEvent, name).toHaveBeenCalledTimes(1));
+      expect(h.refusals, name).toEqual([]);
+      expect(fetches.filter((f) => f.url.includes('/api/matrix/send')), name).toEqual([]);
+      transport.stop();
+    }
+  });
+
+  it('control: text in a relay-locked room still goes through the relay, as before', async () => {
+    const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }));
+    const transport = await open(h.options, { enforcement: ENFORCED(false), myLevel: 0 });
+    transport.send(SECRET, 'hello');
+    await vi.waitFor(() => expect(fetches.filter((f) => f.url.includes('/api/matrix/send'))).toHaveLength(1));
+    expect(h.upload).not.toHaveBeenCalled();
+    transport.stop();
+  });
+});
+
+describe('encryptedMedia retry', () => {
+  it('an unavailable upload can be retried, with a fresh key', async () => {
+    let attempt = 0;
+    const h = hooks(async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error('offline');
+      return { ok: true, url: 'mxc://hs.test/c' };
+    });
+    const transport = await open(h.options);
+    transport.sendMedia!(SECRET, photo());
+    await vi.waitFor(() => expect(h.refusals).toHaveLength(1));
+    const first = h.refusals[0] as any;
+    expect(first.code).toBe('unavailable');
+    expect(typeof first.retry).toBe('function');
+    first.retry();
+    await vi.waitFor(() => expect(sendEvent).toHaveBeenCalledTimes(1));
+    const keys = h.upload.mock.calls.map((c: any[]) => c[0].file.key.k);
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(h.refusals).toHaveLength(1);
+    transport.stop();
+  });
+
+  it('a send-failed photo can be retried', async () => {
+    sendEvent.mockRejectedValueOnce(new Error('network'));
+    const h = hooks(async () => ({ ok: true, url: 'mxc://hs.test/c' }));
+    const transport = await open(h.options);
+    transport.sendMedia!(SECRET, photo());
+    await vi.waitFor(() => expect(h.refusals).toHaveLength(1));
+    expect((h.refusals[0] as any).code).toBe('send-failed');
+    (h.refusals[0] as any).retry();
+    await vi.waitFor(() => expect(sendEvent).toHaveBeenCalledTimes(2));
+    expect(h.refusals).toHaveLength(1);
+    transport.stop();
+  });
+
+  it('refused, invalid and unsupported have no retry; retry after stop() does nothing', async () => {
+    for (const [answer, upload] of [
+      [async () => ({ ok: false, reason: 'no' }), photo()],
+      [async () => ({ ok: true, url: 'https://x' }), photo()],
+      [async () => ({ ok: true, url: 'mxc://hs.test/c' }), photo({ mimeType: 'image/svg+xml' })],
+    ] as const) {
+      const h = hooks(answer as never);
+      const transport = await open(h.options);
+      transport.sendMedia!(SECRET, upload as never);
+      await vi.waitFor(() => expect(h.refusals).toHaveLength(1));
+      expect((h.refusals[0] as any).retry).toBeUndefined();
+      transport.stop();
+    }
+    const h = hooks(async () => {
+      throw new Error('offline');
+    });
+    const transport = await open(h.options);
+    transport.sendMedia!(SECRET, photo());
+    await vi.waitFor(() => expect(h.refusals).toHaveLength(1));
+    transport.stop();
+    (h.refusals[0] as any).retry();
+    await settle();
+    expect(h.upload).toHaveBeenCalledTimes(1);
+  });
+
+});
+
+describe('encryptedMedia controls', () => {
   it('control: left out (or not an object), an encrypted room drops the photo as before', async () => {
     for (const value of [undefined, null, false, 'x', 1] as unknown[]) {
       warnings = [];
@@ -261,7 +513,7 @@ describe('encryptedMedia send', () => {
       const returned = transport.sendMedia!(SECRET, photo());
       expect(returned, String(value)).toBeUndefined();
       await settle();
-      expect(warnings, String(value)).toEqual([
+      expect(warnings.filter((w) => w.startsWith('[matrix]')), String(value)).toEqual([
         '[matrix] media into encrypted or unprojected rooms is not supported yet — dropped',
       ]);
       expect(uploadContent, String(value)).not.toHaveBeenCalled();

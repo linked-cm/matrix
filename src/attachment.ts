@@ -113,7 +113,13 @@ export function isEncryptedFile(file: unknown): file is MatrixEncryptedFile {
 }
 
 /**
- * Decrypt a Matrix `v2` attachment. Rejects when the ciphertext's SHA-256 is
+ * Decrypt a Matrix `v2` attachment. The counter is the iv's low 64 bits and
+ * wraps without carrying into the nonce (WebCrypto's `length: 64`), as Element
+ * and the spec do. `v1` files are refused on purpose: a `v1` iv's counter half
+ * need not start at zero, so a file can cross the 64-bit wrap, where an
+ * AES-CTR with a 128-bit counter decrypts it differently. A photo that may
+ * decrypt differently in different clients cannot be checked once and trusted
+ * everywhere, and current clients send `v2`. Rejects when the ciphertext's SHA-256 is
  * not `file.hashes.sha256`, or the key or iv is malformed.
  */
 export async function decryptAttachment(

@@ -20,6 +20,7 @@ import {
   type MatrixEncryptedFile,
   type MatrixEncryptedFileDraft,
 } from './attachment.js';
+import { imageSize } from './imageSize.js';
 
 export type { MatrixAttachmentKey, MatrixEncryptedFile, MatrixEncryptedFileDraft } from './attachment.js';
 
@@ -43,6 +44,13 @@ export interface MatrixMediaRefusal {
   code: MatrixMediaRefusalCode;
   /** A short reason: the app's own when its hook refused, otherwise the package's. */
   reason: string;
+  /**
+   * Try again. Set for `unavailable` and `send-failed`, the outcomes a retry can
+   * change; a send retry encrypts afresh. Does nothing once the transport has
+   * stopped. Not set for `refused`, `invalid` or `unsupported`: those need a
+   * person (the app's own help path).
+   */
+  retry?: () => void;
 }
 
 /** What the `upload` hook gets. */
@@ -115,12 +123,25 @@ export interface MatrixEncryptedMediaOptions {
   timeoutMs?: number;
   /** The largest photo sent or downloaded, in bytes. Default 16 MiB. */
   maxBytes?: number;
+  /**
+   * The most pixels (width × height) a photo may have, read from its header
+   * before it is encrypted or shown, so a small file that decodes to a huge
+   * bitmap is refused. Default 4096 × 4096.
+   */
+  maxPixels?: number;
 }
 
 /** Photo types sent and shown in encrypted rooms. */
 export const ENCRYPTED_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
 export const DEFAULT_MEDIA_TIMEOUT_MS = 60_000;
 export const DEFAULT_MEDIA_MAX_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_MEDIA_MAX_PIXELS = 4096 * 4096;
+
+/** True when the photo's header gives dimensions within `maxPixels`. */
+function sizeAllowed(bytes: Uint8Array, mimeType: string, maxPixels: number): boolean {
+  const size = imageSize(bytes, mimeType);
+  return !!size && size.width * size.height <= maxPixels;
+}
 
 /** Content keys the app's extra `content` can never replace. */
 const CORE_KEYS = new Set(['msgtype', 'body', 'url', 'file', 'info', 'm.relates_to', 'm.new_content']);
@@ -150,10 +171,11 @@ export async function callHook<T>(
   stopSignal: AbortSignal,
   timeoutMs: number
 ): Promise<T> {
+  // A stopped transport never runs a hook.
+  if (stopSignal.aborted) throw refused('unavailable');
   const controller = new AbortController();
   const onStop = () => controller.abort();
   stopSignal.addEventListener('abort', onStop);
-  if (stopSignal.aborted) controller.abort();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -190,6 +212,8 @@ export async function prepareEncryptedPhoto(
 ): Promise<Record<string, unknown>> {
   const maxBytes = optionNumber(hooks.maxBytes, DEFAULT_MEDIA_MAX_BYTES);
   const timeoutMs = optionNumber(hooks.timeoutMs, DEFAULT_MEDIA_TIMEOUT_MS);
+  const maxPixels = optionNumber(hooks.maxPixels, DEFAULT_MEDIA_MAX_PIXELS);
+  if (context.stopSignal.aborted) throw refused('unavailable');
   if (
     upload?.kind !== 'image' ||
     !(upload.blob instanceof Blob) ||
@@ -198,9 +222,16 @@ export async function prepareEncryptedPhoto(
   ) {
     throw refused('unsupported');
   }
+  let plaintext: ArrayBuffer;
+  try {
+    plaintext = await upload.blob.arrayBuffer();
+  } catch {
+    throw refused('unavailable');
+  }
+  if (!sizeAllowed(new Uint8Array(plaintext), upload.mimeType, maxPixels)) throw refused('unsupported');
   let encrypted: Awaited<ReturnType<typeof encryptAttachment>>;
   try {
-    encrypted = await encryptAttachment(await upload.blob.arrayBuffer());
+    encrypted = await encryptAttachment(plaintext);
   } catch {
     throw refused('unavailable');
   }
@@ -250,6 +281,35 @@ export async function prepareEncryptedPhoto(
   };
 }
 
+/** Read a response body, stopping (and cancelling the stream) once it passes `maxBytes`. */
+async function readCapped(res: Response, maxBytes: number): Promise<ArrayBuffer> {
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const bytes = await res.arrayBuffer();
+    if (bytes.byteLength > maxBytes) throw refused('unsupported');
+    return bytes;
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw refused('unsupported');
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out.buffer;
+}
+
 /** The download URLs for an mxc: authenticated media first, then the legacy path. */
 export function downloadUrlsFor(mxc: string, homeserverUrl: string): string[] {
   const m = mxc.match(/^mxc:\/\/([^/]+)\/([^/?#]+)$/);
@@ -276,6 +336,7 @@ export async function openEncryptedPhoto(
 ): Promise<Blob> {
   const maxBytes = optionNumber(hooks.maxBytes, DEFAULT_MEDIA_MAX_BYTES);
   const timeoutMs = optionNumber(hooks.timeoutMs, DEFAULT_MEDIA_TIMEOUT_MS);
+  const maxPixels = optionNumber(hooks.maxPixels, DEFAULT_MEDIA_MAX_PIXELS);
   const file = item.content.file;
   if (!isEncryptedFile(file)) throw refused('invalid');
   const info = (item.content.info && typeof item.content.info === 'object' ? item.content.info : {}) as Record<
@@ -285,6 +346,9 @@ export async function openEncryptedPhoto(
   const mimeType = info.mimetype;
   if (typeof mimeType !== 'string' || !ENCRYPTED_MEDIA_TYPES.has(mimeType)) throw refused('unsupported');
   if (typeof info.size === 'number' && info.size > maxBytes) throw refused('unsupported');
+  if (typeof info.w === 'number' && typeof info.h === 'number' && info.w * info.h > maxPixels) {
+    throw refused('unsupported');
+  }
 
   const ciphertext = await callHook(
     async (signal) => {
@@ -297,9 +361,7 @@ export async function openEncryptedPhoto(
         if (!res.ok) throw new Error(`download failed: ${res.status}`);
         const length = Number(res.headers.get('content-length'));
         if (Number.isFinite(length) && length > maxBytes) throw refused('unsupported');
-        const bytes = await res.arrayBuffer();
-        if (bytes.byteLength > maxBytes) throw refused('unsupported');
-        return bytes;
+        return readCapped(res, maxBytes);
       }
       throw new Error('download not found');
     },
@@ -345,5 +407,7 @@ export async function openEncryptedPhoto(
   } catch {
     throw refused('invalid');
   }
+  // The decoded size comes from the photo's own header, not the sender's `info`.
+  if (!sizeAllowed(new Uint8Array(plaintext), mimeType, maxPixels)) throw refused('unsupported');
   return new Blob([plaintext], { type: mimeType });
 }
