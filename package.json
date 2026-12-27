@@ -49,7 +49,7 @@
     "start": "npm exec linked dev",
     "build": "npm exec linked build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run --config vitest.config.ts"
+    "test": "npm run typecheck && vitest run --config vitest.config.ts"
   },
   "exports": {
     ".": {
