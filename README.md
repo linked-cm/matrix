@@ -155,6 +155,18 @@ const transport = await createMatrixMessaging(session, chat, {
 });
 ```
 
+The browser check is not enough on its own: the session cookie the save
+request carries may already be another person's. The app's save route must
+take the account from the verified session and refuse a body naming any other
+account:
+
+```ts
+// server: POST /api/chat/recovery-key { mxid, keyId, key }
+const own = await matrixMxidFor(verifiedSession.webId, bridgeConfig); // the session's own account
+if (body.mxid !== own) return res.status(403).json({ error: 'not your account' });
+await storeRecoveryKey(verifiedSession.person, body.keyId, body.key); // keyed by the session, never the body
+```
+
 - `cryptoCallbacks` goes to `createClient` as given, so the SDK calls it
   whenever it needs the key (for example `getSecretStorageKey`). Without it,
   `createClient` gets no `cryptoCallbacks` key. A stopped client's work still
