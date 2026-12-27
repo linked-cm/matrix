@@ -50,6 +50,19 @@ import {
   type MatrixEncryptedMediaStatus,
   type MatrixMediaRefusal,
 } from './encryptedMedia.js';
+import {
+  createDeviceGate,
+  deviceRefreshOptions,
+  DEVICES_NOT_SECURED,
+  DevicesNotSecured,
+  type MatrixDeviceRefreshOptions,
+} from './deviceRefresh.js';
+
+export type {
+  MatrixDeviceRefreshOptions,
+  MatrixSecuringState,
+  MatrixSendRefusal,
+} from './deviceRefresh.js';
 
 export type {
   MatrixAttachmentKey,
@@ -302,6 +315,30 @@ export interface MatrixMessagingOptions {
    * `createMatrixMessaging`. Unencrypted rooms are unchanged.
    */
   encryptedMedia?: MatrixEncryptedMediaOptions;
+  /**
+   * Make sure every current device of an encrypted room's members gets the
+   * room key. `true`, or an object with `timeoutMs`, `onPending` and
+   * `onSendRefused`. Off by default: sends are encrypted for the devices the
+   * SDK already knows, as before.
+   *
+   * Some homeservers (Continuwuity, at least 26.7.1 to 26.11.1) don't tell a
+   * client about a person's new device when the two come to share an
+   * encrypted room again, and the SDK can encrypt before a device query
+   * returns. Messages to the missed device are then unreadable on it. With
+   * this option, the first send into an encrypted room in a session, and the
+   * first after any join or invite in it, waits until the SDK knows every
+   * device the homeserver lists for the room's members (refreshing them with
+   * `CryptoApi.markAllTrackedUsersAsDirty` when one is missing). Sends in a
+   * room already checked don't wait.
+   *
+   * While sends wait, `onPending({ threadId, pending: true })` is called, so
+   * the app can show "securing chat…"; nothing is shown as sent. After
+   * `timeoutMs` (default 15 s) nothing is sent: `onSendRefused` gets code
+   * `unavailable`, a reason and `retry()` (photos go through
+   * `encryptedMedia.onSendRefused`). Never sends unencrypted. Rooms that
+   * aren't encrypted are unchanged.
+   */
+  refreshDevicesBeforeSend?: boolean | MatrixDeviceRefreshOptions;
 }
 
 function resolveCryptoDatabasePrefix(
@@ -596,6 +633,7 @@ export async function createMatrixMessaging(
       }
     }
   }
+  const refreshOptions = deviceRefreshOptions(options.refreshDevicesBeforeSend);
   const cryptoDatabasePrefix =
     options.cryptoDatabasePrefix === undefined
       ? undefined
@@ -1006,7 +1044,18 @@ export async function createMatrixMessaging(
       return;
     }
     if (stopped) return;
-    // Checked again: the room may have changed during the upload.
+    if (deviceGate) {
+      try {
+        await deviceGate.wait(threadId);
+      } catch (cause) {
+        if (cause instanceof DevicesNotSecured && !stopped) {
+          refuseSend(threadId, new MediaRefused('unavailable', DEVICES_NOT_SECURED), upload);
+        }
+        return;
+      }
+      if (stopped) return;
+    }
+    // Checked again: the room may have changed during the upload or the device check.
     if (!sendsEndToEnd(threadId)) {
       refuseSend(threadId, new MediaRefused('unsupported', NOT_END_TO_END), upload);
       return;
@@ -1035,13 +1084,46 @@ export async function createMatrixMessaging(
     }
   };
 
+  // Opt-in: check an encrypted room's devices before the SDK encrypts into it.
+  const deviceGate = refreshOptions
+    ? createDeviceGate({
+        client,
+        mxid: session.mxid,
+        options: refreshOptions,
+        isEncrypted: (roomId) =>
+          snapshotsById.get(roomId)?.encrypted === true ||
+          client.getRoom?.(roomId)?.hasEncryptionStateEvent?.() === true,
+        changed: () => reproject(),
+      })
+    : undefined;
+
+  /**
+   * Wait at the device gate. `true`: send now. `false`: don't send (refused,
+   * reported with `resend` as its retry, or the transport stopped).
+   */
+  const passDeviceGate = async (threadId: string, resend: () => Promise<void>): Promise<boolean> => {
+    try {
+      await deviceGate!.wait(threadId);
+      return !stopped;
+    } catch (cause) {
+      if (cause instanceof DevicesNotSecured) {
+        deviceGate!.refuse(threadId, () => {
+          resend().catch((error: unknown) => console.warn('[matrix] send failed:', error));
+        });
+      }
+      return false;
+    }
+  };
+
   const relayVisibleEvent = async (
     threadId: string,
     eventType: string,
     content: Record<string, unknown>
   ): Promise<void> => {
     const enforcement = session.enforcement;
+    const resend = () => relayVisibleEvent(threadId, eventType, content);
     if (!enforcement) {
+      if (deviceGate && !(await passDeviceGate(threadId, resend))) return;
       await client.sendEvent(threadId as any, eventType as any, content as any);
       return;
     }
@@ -1084,6 +1166,7 @@ export async function createMatrixMessaging(
         reproject();
         return;
       }
+      if (deviceGate && !(await passDeviceGate(threadId, resend))) return;
       const res = (await client.sendEvent(
         threadId as any,
         eventType as any,
@@ -1363,6 +1446,7 @@ export async function createMatrixMessaging(
     },
     stop: () => {
       stopped = true;
+      deviceGate?.stop();
       abortCrypto?.();
       if (mediaStop) {
         mediaStop.abort();

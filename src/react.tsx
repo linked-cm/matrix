@@ -18,6 +18,7 @@ import {
   type MatrixCryptoCallbacks,
   type MatrixCryptoContext,
   type MatrixCryptoDatabasePrefix,
+  type MatrixDeviceRefreshOptions,
   type MatrixEncryptedMediaOptions,
   type MatrixSessionHeaders,
 } from './client.js';
@@ -79,6 +80,8 @@ export interface MatrixTransportOptions {
   hideLeftRooms?: boolean;
   /** Photos in encrypted rooms, through the app's upload hook (`MatrixMessagingOptions.encryptedMedia`). */
   encryptedMedia?: MatrixEncryptedMediaOptions;
+  /** Check an encrypted room's devices before sending (`MatrixMessagingOptions.refreshDevicesBeforeSend`). */
+  refreshDevicesBeforeSend?: boolean | MatrixDeviceRefreshOptions;
   /** Expose the seam (never credentials) on `window[debugHandle]` for devtools. */
   debugHandle?: string;
 }
@@ -133,6 +136,7 @@ async function connect(): Promise<void> {
   const onCrypto = options.onCrypto;
   const hideLeftRooms = options.hideLeftRooms;
   const encryptedMedia = options.encryptedMedia;
+  const refreshDevicesBeforeSend = options.refreshDevicesBeforeSend;
   const generation = ++connectGeneration;
   openedFor = webId;
   state = 'connecting';
@@ -157,6 +161,7 @@ async function connect(): Promise<void> {
       ...(onCrypto === undefined ? {} : { onCrypto }),
       ...(hideLeftRooms === true ? { hideLeftRooms } : {}),
       ...(encryptedMedia === undefined ? {} : { encryptedMedia }),
+      ...(refreshDevicesBeforeSend === undefined ? {} : { refreshDevicesBeforeSend }),
     });
     if (generation !== connectGeneration) {
       transport.stop();

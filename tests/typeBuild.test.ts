@@ -55,6 +55,9 @@ import {
   type MatrixEncryptedMediaOptions,
   type MatrixMediaRefusal,
   type MatrixMessagingOptions,
+  type MatrixDeviceRefreshOptions,
+  type MatrixSecuringState,
+  type MatrixSendRefusal,
 } from '@linked.cm/matrix/client';
 import { decryptAttachment, encryptAttachment } from '@linked.cm/matrix/attachment';
 import { useMatrixTransport, type MatrixTransportOptions } from '@linked.cm/matrix/react';
@@ -80,7 +83,18 @@ const media: MatrixEncryptedMediaOptions = {
   maxBytes: 1024,
   maxPixels: 640 * 480,
 };
-const hook: Partial<MatrixTransportOptions> = { onCrypto: options.onCrypto, encryptedMedia: media };
+const refresh: MatrixDeviceRefreshOptions = {
+  timeoutMs: 5000,
+  onPending: (state: MatrixSecuringState) => void (state.pending ? state.threadId : null),
+  onSendRefused: (refusal: MatrixSendRefusal) => (refusal.code === 'unavailable' ? refusal.retry() : void refusal.reason),
+};
+const refreshing: MatrixMessagingOptions = { refreshDevicesBeforeSend: refresh };
+const refreshingToo: MatrixMessagingOptions = { refreshDevicesBeforeSend: true };
+const hook: Partial<MatrixTransportOptions> = {
+  onCrypto: options.onCrypto,
+  encryptedMedia: media,
+  refreshDevicesBeforeSend: refreshing.refreshDevicesBeforeSend ?? refreshingToo.refreshDevicesBeforeSend,
+};
 
 export { createMatrixMessaging, decryptAttachment, encryptAttachment, fetchMatrixSession, hook, media, options, resolveMatrixNamespace, useMatrixTransport };
 `;
@@ -136,7 +150,7 @@ function typeCheck(dir: string): { ok: boolean; output: string } {
 
 describe('published type files', () => {
   it('never import matrix-js-sdk', () => {
-    for (const file of ['client.d.ts', 'react.d.ts', 'index.d.ts', 'attachment.d.ts', 'encryptedMedia.d.ts', 'imageSize.d.ts']) {
+    for (const file of ['client.d.ts', 'react.d.ts', 'index.d.ts', 'attachment.d.ts', 'encryptedMedia.d.ts', 'imageSize.d.ts', 'deviceRefresh.d.ts']) {
       const text = readFileSync(join(emitted, 'lib', 'esm', file), 'utf8');
       expect(text, file).not.toMatch(/from ['"]matrix-js-sdk/);
     }

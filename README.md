@@ -215,6 +215,62 @@ matrix-js-sdk, which stays an optional peer. The objects at run time are the
 SDK's own. For the rest of its API, cast:
 `crypto as unknown as CryptoApi` (from `matrix-js-sdk/lib/crypto-api`).
 
+### Messages for every current device
+
+With some homeservers, a message in an encrypted room can be unreadable on a
+person's new device. A client learns about other people's new devices from
+the homeserver's `device_lists.changed`, and Continuwuity (at least 26.7.1 to
+26.11.1) leaves it out when two people come to share an encrypted room again:
+only the person who joins last hears about the other. If one of them signed in
+on a new device while they shared no room, the other keeps encrypting for the
+old device list. The new device then shows "The sender's device has not sent
+us the keys", for every message, not just the first. Separately, the SDK
+doesn't wait for a device query already in flight, so a message sent just as a
+change arrives can miss the new device even on a homeserver that follows the
+spec.
+
+`refreshDevicesBeforeSend` makes sure the room key reaches every current
+device first:
+
+```ts
+const transport = await createMatrixMessaging(session, chat, {
+  refreshDevicesBeforeSend: {
+    onPending: ({ threadId, pending }) => setSecuring(threadId, pending), // "Securing chat…"
+    onSendRefused: ({ threadId, reason, retry }) => showComposerError(threadId, reason, retry),
+    timeoutMs: 15_000, // the default
+  },
+});
+```
+
+- The first send into an encrypted room in a session, and the first after
+  anyone joins or is invited to it, waits while the room is checked. The
+  transport asks the homeserver for the members' devices (`/keys/query`) and
+  compares them with the devices the SDK's crypto knows. If one is missing,
+  it marks the SDK's device lists out of date
+  (`CryptoApi.markAllTrackedUsersAsDirty`), has the SDK query them, and waits
+  until the SDK knows every listed device. Only then is the message encrypted
+  and sent.
+- Sends into a room already checked don't wait. Sends made while a room is
+  checked wait too, and go out in order.
+- While sends wait, `onPending({ threadId, pending: true })` is called, then
+  `pending: false` when they go out or are refused. Nothing shows as sent
+  before then: the SDK's own pending echo starts only when the message is
+  encrypted.
+- If the devices aren't confirmed within `timeoutMs`, nothing is sent.
+  `onSendRefused` gets `{ threadId, code: 'unavailable', reason, retry }`,
+  once per refused send, and `retry()` checks again and sends. Photos sent
+  with `encryptedMedia` are refused through `encryptedMedia.onSendRefused`,
+  with the same code and a retry. Without `onSendRefused`, the refusal is
+  logged.
+- A message is never sent unencrypted. Rooms without encryption are
+  unchanged, and so is everything after `stop()`: a waiting send is dropped
+  without a refusal.
+
+`true` turns it on with the defaults. Off (the default), sends are encrypted
+for the devices the SDK already knows, as in 3.6.0. `onPending` and
+`onSendRefused`, when given, must be functions; anything else rejects
+`createMatrixMessaging`. `useMatrixTransport` takes the same option.
+
 ### Photos in encrypted rooms
 
 Without options, `sendMedia` into an encrypted room drops the photo, and a
