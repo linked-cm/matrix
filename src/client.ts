@@ -41,12 +41,102 @@ import {
   type MatrixEnforcementSession,
 } from './enforcement.js';
 import { canonicalWebId, isRelayIdentityMxid, mxidForWebId } from './mxid.js';
-import type { ICreateClientOpts, MatrixClient } from 'matrix-js-sdk';
 
-/** matrix-js-sdk's crypto API, as `MatrixClient.getCrypto()` returns it. */
-export type MatrixCryptoApi = NonNullable<ReturnType<MatrixClient['getCrypto']>>;
-/** matrix-js-sdk's `CryptoCallbacks`, as `createClient` takes them. */
-export type MatrixCryptoCallbacks = NonNullable<ICreateClientOpts['cryptoCallbacks']>;
+// The crypto types below are this package's own structural types. They
+// describe the part of matrix-js-sdk's `CryptoApi` and `CryptoCallbacks` that
+// key setup and restore need, so the published type files never import
+// matrix-js-sdk (an optional peer). The SDK's own objects fit them; for its
+// full API, cast: `crypto as unknown as CryptoApi` (from
+// `matrix-js-sdk/lib/crypto-api`).
+
+/** How a secret-storage key was derived from a passphrase, if it was. */
+export interface MatrixPassphraseInfo {
+  algorithm: 'm.pbkdf2';
+  iterations: number;
+  salt: string;
+  bits?: number;
+}
+
+/** A secret-storage key's description, as the SDK passes it to the callbacks. */
+export interface MatrixSecretStorageKeyDescription {
+  name: string;
+  algorithm: string;
+  passphrase: MatrixPassphraseInfo;
+  iv: string;
+  mac: string;
+}
+
+/** A new secret-storage (recovery) key, from `createRecoveryKeyFromPassphrase`. */
+export interface MatrixGeneratedSecretStorageKey {
+  privateKey: Uint8Array;
+  encodedPrivateKey?: string;
+  keyInfo?: { passphrase?: MatrixPassphraseInfo; name?: string };
+}
+
+/** The secret-storage state of the account, from `getSecretStorageStatus`. */
+export interface MatrixSecretStorageStatus {
+  ready: boolean;
+  defaultKeyId: string | null;
+}
+
+/**
+ * The part of matrix-js-sdk's `CryptoApi` (`client.getCrypto()`) used to set
+ * up and restore keys. The object `onCrypto` receives is the SDK's own.
+ */
+export interface MatrixCryptoApi {
+  bootstrapCrossSigning(opts: {
+    setupNewCrossSigning?: boolean;
+    authUploadDeviceSigningKeys?: (
+      makeRequest: (authData: any) => Promise<unknown>
+    ) => Promise<void>;
+  }): Promise<void>;
+  bootstrapSecretStorage(opts: {
+    createSecretStorageKey?: () => Promise<MatrixGeneratedSecretStorageKey>;
+    setupNewSecretStorage?: boolean;
+    setupNewKeyBackup?: boolean;
+  }): Promise<void>;
+  createRecoveryKeyFromPassphrase(
+    password?: string
+  ): Promise<MatrixGeneratedSecretStorageKey>;
+  isSecretStorageReady(): Promise<boolean>;
+  getSecretStorageStatus(): Promise<MatrixSecretStorageStatus>;
+  isCrossSigningReady(): Promise<boolean>;
+  loadSessionBackupPrivateKeyFromSecretStorage(): Promise<void>;
+  getKeyBackupInfo(): Promise<unknown>;
+  checkKeyBackupAndEnable(): Promise<unknown>;
+  restoreKeyBackup(opts?: object): Promise<unknown>;
+}
+
+/**
+ * matrix-js-sdk `CryptoCallbacks`, as `createClient` takes them. The two
+ * secret-storage callbacks are typed; an object with other SDK callbacks too
+ * (an SDK-typed `CryptoCallbacks`) fits, and is passed on as given.
+ */
+export interface MatrixCryptoCallbacks {
+  // Method syntax, so SDK-typed callbacks (which take `Uint8Array<ArrayBuffer>`
+  // on newer TypeScript) fit as well.
+  getSecretStorageKey?(
+    opts: { keys: Record<string, MatrixSecretStorageKeyDescription> },
+    name: string
+  ): Promise<[string, Uint8Array] | null>;
+  cacheSecretStorageKey?(
+    keyId: string,
+    keyInfo: MatrixSecretStorageKeyDescription,
+    key: Uint8Array
+  ): void;
+}
+
+/**
+ * The second argument to `onCrypto`. `signal` aborts when the transport stops,
+ * which the React hook does when the signed-in person changes or signs out.
+ * Check it, and that `mxid` is still the signed-in account, before saving
+ * anything a run produced.
+ */
+export interface MatrixCryptoContext {
+  signal: AbortSignal;
+  mxid: string;
+  deviceId: string;
+}
 /** This device, for naming its crypto store. */
 export interface MatrixCryptoDevice {
   mxid: string;
@@ -126,7 +216,9 @@ export interface MatrixMessagingOptions {
    * Name prefix for this device's IndexedDB crypto store, passed to
    * `initRustCrypto({ cryptoDatabasePrefix })`. A string, or a function of
    * `{ mxid, deviceId }` so each person and device gets its own store (for
-   * example `` ({ deviceId }) => `app-chat-${deviceId}` ``). Without it the SDK
+   * example `` ({ mxid, deviceId }) => `app-chat-${mxid}|${deviceId}` ``:
+   * device ids are unique only per account, and an MXID cannot contain `|`).
+   * Without it the SDK
    * keeps one store per browser (`matrix-js-sdk`), and a second account or
    * device on that browser fails with "the account in the store doesn't
    * match". The prefix must be a non-empty string; anything else rejects
@@ -142,12 +234,26 @@ export interface MatrixMessagingOptions {
    * and `restoreKeyBackup`. Not called when encryption is unavailable, or after
    * `stop()`. The transport does not wait for it; an error it throws or
    * rejects with is logged, and the transport carries on. Off by default.
+   *
+   * The second argument is `{ signal, mxid, deviceId }` for this transport's
+   * account. `stop()` aborts `signal`; the React hook stops the transport when
+   * the signed-in person changes or signs out. A run already under way is not
+   * cancelled for you: check `signal.aborted` (and that `mxid` is still the
+   * signed-in account) before saving anything it produced, so one person's key
+   * is never saved under another's session. The SDK may also still call
+   * `cryptoCallbacks` from a stopped client's work in flight.
    */
-  onCrypto?: (crypto: MatrixCryptoApi) => void | Promise<void>;
+  onCrypto?: (
+    crypto: MatrixCryptoApi,
+    context: MatrixCryptoContext
+  ) => void | Promise<void>;
   /**
    * Leave rooms out of the transport's spaces and threads once the viewer has
-   * left them or been banned (membership `leave` or `ban`). Only `true` turns
-   * it on. Off by default: every room the SDK holds is shown.
+   * left them or been banned: the room's state holds the viewer's own
+   * `m.room.member` event with membership `leave` or `ban`. A room with no
+   * such event still shows (the SDK's `getMyMembership()` answers `leave` for
+   * an unknown membership; that is not used). Only `true` turns it on. Off by
+   * default: every room the SDK holds is shown.
    */
   hideLeftRooms?: boolean;
 }
@@ -441,7 +547,8 @@ export async function createMatrixMessaging(
     deviceId: session.deviceId,
     ...(options.disableVoip === true ? { disableVoip: true } : {}),
     ...(options.cryptoCallbacks && typeof options.cryptoCallbacks === 'object'
-      ? { cryptoCallbacks: options.cryptoCallbacks }
+      ? // The package's structural type for the SDK's CryptoCallbacks.
+        { cryptoCallbacks: options.cryptoCallbacks as any }
       : {}),
   });
   let cryptoReady = false;
@@ -470,6 +577,8 @@ export async function createMatrixMessaging(
   const webIdToMxid = new Map<string, string>();
   const pendingWebIds = new Set<string>();
   let stopped = false;
+  /** Aborts the `onCrypto` context's signal; set only when `onCrypto` is on. */
+  let abortCrypto: (() => void) | undefined;
 
   const resolveWebId = (webId: string) => {
     let key: string;
@@ -509,7 +618,12 @@ export async function createMatrixMessaging(
     const rooms: RoomSnapshot[] = (
       options.hideLeftRooms === true
         ? held.filter(
-            (room: any) => !LEFT_MEMBERSHIPS.has(room.getMyMembership?.())
+            (room: any) =>
+              !LEFT_MEMBERSHIPS.has(
+                room.currentState
+                  ?.getStateEvents?.('m.room.member', session.mxid)
+                  ?.getContent?.()?.membership
+              )
           )
         : held
     )
@@ -573,6 +687,13 @@ export async function createMatrixMessaging(
   }
   const onCrypto = options.onCrypto;
   if (typeof onCrypto === 'function' && cryptoReady) {
+    const abort = new AbortController();
+    abortCrypto = () => abort.abort();
+    const context: MatrixCryptoContext = {
+      signal: abort.signal,
+      mxid: session.mxid,
+      deviceId: session.deviceId,
+    };
     let handedOver = false;
     const handOver = (syncState: string) => {
       if (handedOver || syncState !== 'PREPARED') return;
@@ -581,7 +702,7 @@ export async function createMatrixMessaging(
       handedOver = true;
       client.off('sync' as any, handOver);
       void Promise.resolve()
-        .then(() => (stopped ? undefined : onCrypto(crypto)))
+        .then(() => (stopped ? undefined : onCrypto(crypto, context)))
         .catch((cause) => {
           console.warn('[matrix] onCrypto failed:', cause);
         });
@@ -918,6 +1039,7 @@ export async function createMatrixMessaging(
     },
     stop: () => {
       stopped = true;
+      abortCrypto?.();
       client.removeAllListeners();
       client.stopClient();
     },

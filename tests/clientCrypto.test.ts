@@ -204,8 +204,14 @@ describe('onCrypto', () => {
     expect(onCrypto).not.toHaveBeenCalled();
     await answerSync(client, 'PREPARED');
     await vi.waitFor(() => expect(onCrypto).toHaveBeenCalledTimes(1));
-    expect(onCrypto.mock.calls[0]).toEqual([FAKE_CRYPTO]);
+    expect(onCrypto.mock.calls[0]).toHaveLength(2);
     expect(onCrypto.mock.calls[0][0]).toBe(FAKE_CRYPTO);
+    const context = onCrypto.mock.calls[0][1];
+    expect(Object.keys(context).sort()).toEqual(['deviceId', 'mxid', 'signal']);
+    expect(context.mxid).toBe(ME);
+    expect(context.deviceId).toBe('DEVICE1');
+    expect(context.signal).toBeInstanceOf(AbortSignal);
+    expect(context.signal.aborted).toBe(false);
     // Later syncs, even a second PREPARED, do not call it again.
     await answerSync(client, 'SYNCING');
     client.emit('sync' as any, 'PREPARED', 'SYNCING');
@@ -270,6 +276,44 @@ describe('onCrypto', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(onCrypto).not.toHaveBeenCalled();
+  });
+
+  it("stop() aborts the context's signal of a run under way", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const seen: Array<{ aborted: boolean; at: string }> = [];
+    const onCrypto = vi.fn(async (_crypto: unknown, { signal }: { signal: AbortSignal }) => {
+      seen.push({ aborted: signal.aborted, at: 'start' });
+      signal.addEventListener('abort', () => seen.push({ aborted: signal.aborted, at: 'abort event' }));
+      await gate;
+      seen.push({ aborted: signal.aborted, at: 'after gate' });
+    });
+    const { transport, client } = await open({ onCrypto });
+    await answerSync(client, 'PREPARED');
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    transport.stop();
+    release();
+    await vi.waitFor(() => expect(seen).toHaveLength(3));
+    expect(seen).toEqual([
+      { aborted: false, at: 'start' },
+      { aborted: true, at: 'abort event' },
+      { aborted: true, at: 'after gate' },
+    ]);
+  });
+
+  it('control: while the transport runs, the signal stays unaborted', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let after: boolean | undefined;
+    const onCrypto = async (_crypto: unknown, { signal }: { signal: AbortSignal }) => {
+      await gate;
+      after = signal.aborted;
+    };
+    const { transport, client } = await open({ onCrypto });
+    await answerSync(client, 'PREPARED');
+    release();
+    await vi.waitFor(() => expect(after).toBe(false));
+    transport.stop();
   });
 
   it('is not called after stop()', async () => {

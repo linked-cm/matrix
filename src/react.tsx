@@ -16,6 +16,7 @@ import {
   fetchMatrixSession,
   type MatrixCryptoApi,
   type MatrixCryptoCallbacks,
+  type MatrixCryptoContext,
   type MatrixCryptoDatabasePrefix,
   type MatrixSessionHeaders,
 } from './client.js';
@@ -64,8 +65,15 @@ export interface MatrixTransportOptions {
    * form here: the device is known only once the session route answers.
    */
   cryptoDatabasePrefix?: MatrixCryptoDatabasePrefix;
-  /** Called once with the crypto API after the first sync (`MatrixMessagingOptions.onCrypto`). */
-  onCrypto?: (crypto: MatrixCryptoApi) => void | Promise<void>;
+  /**
+   * Called once with the crypto API after the first sync
+   * (`MatrixMessagingOptions.onCrypto`). Its `signal` aborts when the hook
+   * drops the transport: on a change of signed-in person, or sign-out.
+   */
+  onCrypto?: (
+    crypto: MatrixCryptoApi,
+    context: MatrixCryptoContext
+  ) => void | Promise<void>;
   /** Leave out rooms the viewer has left or been banned from (`MatrixMessagingOptions.hideLeftRooms`). */
   hideLeftRooms?: boolean;
   /** Expose the seam (never credentials) on `window[debugHandle]` for devtools. */
