@@ -18,6 +18,7 @@ import {
   type MatrixCryptoCallbacks,
   type MatrixCryptoContext,
   type MatrixCryptoDatabasePrefix,
+  type MatrixEncryptedMediaOptions,
   type MatrixSessionHeaders,
 } from './client.js';
 import type { MatrixEnforcementRequirement } from './enforcement.js';
@@ -76,6 +77,8 @@ export interface MatrixTransportOptions {
   ) => void | Promise<void>;
   /** Leave out rooms the viewer has left or been banned from (`MatrixMessagingOptions.hideLeftRooms`). */
   hideLeftRooms?: boolean;
+  /** Photos in encrypted rooms, through the app's upload hook (`MatrixMessagingOptions.encryptedMedia`). */
+  encryptedMedia?: MatrixEncryptedMediaOptions;
   /** Expose the seam (never credentials) on `window[debugHandle]` for devtools. */
   debugHandle?: string;
 }
@@ -129,6 +132,7 @@ async function connect(): Promise<void> {
   const cryptoDatabasePrefix = options.cryptoDatabasePrefix;
   const onCrypto = options.onCrypto;
   const hideLeftRooms = options.hideLeftRooms;
+  const encryptedMedia = options.encryptedMedia;
   const generation = ++connectGeneration;
   openedFor = webId;
   state = 'connecting';
@@ -152,6 +156,7 @@ async function connect(): Promise<void> {
       ...(cryptoDatabasePrefix === undefined ? {} : { cryptoDatabasePrefix }),
       ...(onCrypto === undefined ? {} : { onCrypto }),
       ...(hideLeftRooms === true ? { hideLeftRooms } : {}),
+      ...(encryptedMedia === undefined ? {} : { encryptedMedia }),
     });
     if (generation !== connectGeneration) {
       transport.stop();

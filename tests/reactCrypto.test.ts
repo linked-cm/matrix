@@ -70,6 +70,16 @@ describe('useMatrixTransport crypto and room options', () => {
     expect(Object.keys(undef).sort()).toEqual(Object.keys(left).sort());
   });
 
+  it('passes encryptedMedia through as given, and adds no key when it is left out', async () => {
+    const encryptedMedia = { upload: async () => ({ ok: false as const, reason: 'no' }) };
+    const given = await connectOnce({ encryptedMedia });
+    expect(given.encryptedMedia).toBe(encryptedMedia);
+    const left = await connectOnce({});
+    expect(Object.keys(left)).not.toContain('encryptedMedia');
+    const undef = await connectOnce({ encryptedMedia: undefined });
+    expect(Object.keys(undef)).not.toContain('encryptedMedia');
+  });
+
   it('control: hideLeftRooms other than true is not passed on', async () => {
     const left = await connectOnce({});
     for (const value of [false, null, 'true', 'false', 1, 0] as unknown[]) {

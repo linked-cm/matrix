@@ -41,6 +41,30 @@ import {
   type MatrixEnforcementSession,
 } from './enforcement.js';
 import { canonicalWebId, isRelayIdentityMxid, mxidForWebId } from './mxid.js';
+import {
+  MediaRefused,
+  openEncryptedPhoto,
+  prepareEncryptedPhoto,
+  refused,
+  type MatrixEncryptedMediaOptions,
+  type MatrixEncryptedMediaStatus,
+  type MatrixMediaRefusal,
+} from './encryptedMedia.js';
+
+export type {
+  MatrixAttachmentKey,
+  MatrixEncryptedFile,
+  MatrixEncryptedFileDraft,
+  MatrixEncryptedMediaCheck,
+  MatrixEncryptedMediaContext,
+  MatrixEncryptedMediaOptions,
+  MatrixEncryptedMediaStatus,
+  MatrixEncryptedMediaVerdict,
+  MatrixEncryptedUpload,
+  MatrixEncryptedUploadResult,
+  MatrixMediaRefusal,
+  MatrixMediaRefusalCode,
+} from './encryptedMedia.js';
 
 // The crypto types below are this package's own structural types. They
 // describe the part of matrix-js-sdk's `CryptoApi` and `CryptoCallbacks` that
@@ -256,6 +280,28 @@ export interface MatrixMessagingOptions {
    * default: every room the SDK holds is shown.
    */
   hideLeftRooms?: boolean;
+  /**
+   * Photos in encrypted rooms (`m.image` with an encrypted `file`, per the
+   * Matrix spec). Off by default: `sendMedia` into an encrypted room drops the
+   * photo as before, and a received encrypted photo shows only its body.
+   *
+   * - Send: the photo is encrypted on the device, and `upload` gets the
+   *   ciphertext and its key, iv and hash. The app routes it through its own
+   *   server (for example to scan it) and answers `{ ok: true, url }` with the
+   *   mxc URL it uploaded to, or `{ ok: false, reason }`. Only an `ok` answer
+   *   sends the event. A refusal, a throw, a timeout, a malformed answer or a
+   *   failed send sends nothing and calls `onSendRefused` with a code and a
+   *   reason the app can show (fail closed). Photos only (JPEG, PNG, GIF,
+   *   WebP), at most `maxBytes`.
+   * - Show: the ciphertext is downloaded with the session's token, its SHA-256
+   *   checked against the event, `verify` asked (if given), and the photo
+   *   decrypted into an object URL. Until then, and if any step fails, the
+   *   message shows `placeholderText(status)` (or its body).
+   *
+   * `upload` must be a function; an object without one rejects
+   * `createMatrixMessaging`. Unencrypted rooms are unchanged.
+   */
+  encryptedMedia?: MatrixEncryptedMediaOptions;
 }
 
 function resolveCryptoDatabasePrefix(
@@ -536,6 +582,20 @@ export async function createMatrixMessaging(
     }
   );
   if (!probe.ok) throw new Error(`homeserver unreachable: ${probe.status}`);
+  const mediaOption = options.encryptedMedia;
+  const mediaHooks =
+    mediaOption && typeof mediaOption === 'object' ? mediaOption : undefined;
+  if (mediaHooks) {
+    if (typeof mediaHooks.upload !== 'function') {
+      throw new TypeError('encryptedMedia.upload must be a function');
+    }
+    // A hook that is set but not a function is a configuration error, never skipped.
+    for (const hook of ['verify', 'onSendRefused', 'placeholderText'] as const) {
+      if (mediaHooks[hook] !== undefined && typeof mediaHooks[hook] !== 'function') {
+        throw new TypeError(`encryptedMedia.${hook} must be a function`);
+      }
+    }
+  }
   const cryptoDatabasePrefix =
     options.cryptoDatabasePrefix === undefined
       ? undefined
@@ -579,6 +639,14 @@ export async function createMatrixMessaging(
   let stopped = false;
   /** Aborts the `onCrypto` context's signal; set only when `onCrypto` is on. */
   let abortCrypto: (() => void) | undefined;
+  // Encrypted photos (only with `encryptedMedia`): per-event state, object URLs, a stop signal.
+  type ShownPhoto = NonNullable<MsgMessage['media']>;
+  const mediaStop = mediaHooks ? new AbortController() : undefined;
+  const photoState = new Map<
+    string,
+    MatrixEncryptedMediaStatus | { state: 'ready'; media: ShownPhoto }
+  >();
+  const objectUrls = new Set<string>();
 
   const resolveWebId = (webId: string) => {
     let key: string;
@@ -655,17 +723,170 @@ export async function createMatrixMessaging(
     snapshotsById = new Map(rooms.map((r) => [r.roomId, r]));
     spaces = toSpaces(rooms);
     threads = toThreads(rooms);
+    const seenPhotos = new Set<string>();
     messagesByThread = new Map(
       rooms
         .filter((r) => !r.isSpace)
-        .map((r) => [
-          r.roomId,
-          toMessages(r, session.mxid, bots, config, session.homeserverUrl),
-        ])
+        .map((r) => {
+          const projected = toMessages(
+            r,
+            session.mxid,
+            bots,
+            config,
+            session.homeserverUrl
+          );
+          return [
+            r.roomId,
+            mediaHooks ? withEncryptedPhotos(r, projected, seenPhotos) : projected,
+          ];
+        })
     );
+    if (mediaHooks) prunePhotos(seenPhotos);
     v += 1;
     listeners.forEach((fn) => fn());
   };
+
+  /**
+   * How a message event carries media, for encrypted rooms: `encrypted` is an
+   * `m.image` with an encrypted `file` and no `url`, the only kind shown
+   * there; `other` is any other `m.image` or `m.file` (a plain `url`, `url`
+   * and `file`, or a file that is not a photo), which is never shown.
+   */
+  function mediaKindOf(item: TimelineItem): 'encrypted' | 'other' | undefined {
+    if (item.type !== 'm.room.message') return undefined;
+    const content = item.content;
+    if (content.msgtype !== 'm.image' && content.msgtype !== 'm.file') return undefined;
+    return content.msgtype === 'm.image' &&
+      typeof content.url !== 'string' &&
+      !!content.file &&
+      typeof content.file === 'object'
+      ? 'encrypted'
+      : 'other';
+  }
+
+  type PhotoStatus = MatrixEncryptedMediaStatus | { state: 'ready'; media: ShownPhoto };
+
+  function setRefused(roomId: string, eventId: string, why: MediaRefused): void {
+    const refusal: MatrixMediaRefusal = {
+      threadId: roomId,
+      eventId,
+      code: why.code,
+      reason: why.reason,
+    };
+    const status: PhotoStatus = { state: 'refused', refusal };
+    if (why.code === 'unavailable') {
+      refusal.retry = () => {
+        if (stopped || photoState.get(eventId) !== status) return;
+        photoState.delete(eventId);
+        reproject();
+      };
+    }
+    photoState.set(eventId, status);
+  }
+
+  function openPhoto(roomId: string, item: TimelineItem, pending: PhotoStatus): void {
+    // Only the entry this download was started for may be replaced by its outcome:
+    // an event that left the projection meanwhile (redacted, or its room gone) stays gone.
+    const current = () => !stopped && photoState.get(item.id) === pending;
+    void openEncryptedPhoto(
+      { threadId: roomId, eventId: item.id, sender: item.sender, content: item.content },
+      mediaHooks!,
+      {
+        mxid: session.mxid,
+        deviceId: session.deviceId,
+        accessToken: session.accessToken,
+        homeserverUrl: session.homeserverUrl,
+        stopSignal: mediaStop!.signal,
+      }
+    ).then(
+      (blob) => {
+        if (!current()) return;
+        const url = URL.createObjectURL(blob);
+        objectUrls.add(url);
+        const info = (item.content.info ?? {}) as Record<string, unknown>;
+        photoState.set(item.id, {
+          state: 'ready',
+          media: {
+            kind: 'image',
+            url,
+            name:
+              typeof item.content.body === 'string' && item.content.body
+                ? item.content.body
+                : 'attachment',
+            mimeType: blob.type || undefined,
+            size: blob.size,
+            width: typeof info.w === 'number' ? info.w : undefined,
+            height: typeof info.h === 'number' ? info.h : undefined,
+          },
+        });
+        reproject();
+      },
+      (cause) => {
+        if (!current()) return;
+        setRefused(roomId, item.id, cause instanceof MediaRefused ? cause : refused('unavailable'));
+        reproject();
+      }
+    );
+  }
+
+  /** In an encrypted room, show only checked encrypted photos; every other attachment gets the placeholder. */
+  function withEncryptedPhotos(
+    room: RoomSnapshot,
+    messages: MsgMessage[],
+    seen: Set<string>
+  ): MsgMessage[] {
+    if (!room.encrypted) return messages;
+    const media = new Map<string, TimelineItem>();
+    for (const item of room.events) {
+      if (mediaKindOf(item)) media.set(item.id, item);
+    }
+    if (media.size === 0) return messages;
+    return messages.map((message) => {
+      const item = media.get(message.id);
+      if (!item) return message;
+      seen.add(item.id);
+      let status = photoState.get(item.id);
+      if (!status) {
+        if (mediaKindOf(item) === 'encrypted') {
+          const pending: PhotoStatus = { state: 'loading' };
+          photoState.set(item.id, pending);
+          if (!stopped) openPhoto(room.roomId, item, pending);
+        } else {
+          setRefused(
+            room.roomId,
+            item.id,
+            new MediaRefused('unsupported', 'Only end-to-end encrypted photos are shown here.')
+          );
+        }
+        status = photoState.get(item.id)!;
+      }
+      if (status.state === 'ready') {
+        return { ...message, text: undefined, media: status.media };
+      }
+      let text: string | undefined;
+      try {
+        text = mediaHooks!.placeholderText?.(status);
+      } catch (cause) {
+        console.warn('[matrix] placeholderText failed:', cause);
+      }
+      // No media in any case; without a placeholder, the body (the file name) as before.
+      const { media: _dropped, ...rest } = message;
+      const body = typeof item.content.body === 'string' && item.content.body ? item.content.body : undefined;
+      return { ...rest, text: typeof text === 'string' ? text : (rest.text ?? body) };
+    });
+  }
+
+  /** Forget photos no longer projected (redacted, or their room gone), revoking their object URLs. */
+  function prunePhotos(seen: Set<string>): void {
+    for (const [eventId, status] of photoState) {
+      if (seen.has(eventId)) continue;
+      if (status.state === 'ready') {
+        URL.revokeObjectURL(status.media.url);
+        objectUrls.delete(status.media.url);
+      }
+      photoState.delete(eventId);
+    }
+  }
 
   client.on('sync' as any, reproject);
   client.on('Room.timeline' as any, reproject);
@@ -714,6 +935,105 @@ export async function createMatrixMessaging(
   // Typing throttle + receipt guard state  — pure decisions, per-transport.
   const typingThrottle = createTypingThrottle();
   const ackedEventByThread = new Map<string, string>();
+
+  const refuseSend = (threadId: string, cause: unknown, upload: unknown) => {
+    const why = cause instanceof MediaRefused ? cause : refused('unavailable');
+    const refusal: MatrixMediaRefusal = { threadId, code: why.code, reason: why.reason };
+    if (why.code === 'unavailable' || why.code === 'send-failed') {
+      // A retry after stop() does nothing: sendEncryptedPhoto returns at once.
+      refusal.retry = () => void sendEncryptedPhoto(threadId, upload);
+    }
+    try {
+      mediaHooks?.onSendRefused?.(refusal);
+    } catch (error) {
+      console.warn('[matrix] onSendRefused failed:', error);
+    }
+  };
+
+  /**
+   * True only when an event to this room goes out end-to-end encrypted, sent
+   * by this client with Megolm: never through the relay, which would post the
+   * attachment's key in the clear.
+   */
+  const sendsEndToEnd = (threadId: string): boolean => {
+    if (!cryptoReady || !(client as any).getCrypto?.()) return false;
+    const room = snapshotsById.get(threadId);
+    if (!room?.encrypted) return false;
+    const liveRoom = client.getRoom?.(threadId);
+    if (!liveRoom || !isValidMegolmRoom(liveRoom)) return false;
+    if (
+      typeof (client as any).isRoomEncrypted === 'function' &&
+      (client as any).isRoomEncrypted(threadId) !== true
+    ) {
+      return false;
+    }
+    const enforcement = session.enforcement;
+    if (enforcement) {
+      if (enforcement.allowDirectEncryptedRooms !== true) return false;
+      if (
+        typeof room.myLevel !== 'number' ||
+        typeof room.postLevel !== 'number' ||
+        room.myLevel < room.postLevel
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const NOT_END_TO_END = 'Photos can only be sent here end-to-end encrypted, and this room cannot send them that way.';
+
+  /** Encrypt, hand to the app's upload hook, then send end-to-end; every other outcome sends nothing. */
+  const sendEncryptedPhoto = async (threadId: string, upload: any) => {
+    if (stopped) return;
+    if (!cryptoReady || !(client as any).getCrypto?.()) {
+      refuseSend(threadId, refused('unavailable'), upload);
+      return;
+    }
+    if (!sendsEndToEnd(threadId)) {
+      refuseSend(threadId, new MediaRefused('unsupported', NOT_END_TO_END), upload);
+      return;
+    }
+    let content: Record<string, unknown>;
+    try {
+      content = await prepareEncryptedPhoto(threadId, upload, mediaHooks!, {
+        mxid: session.mxid,
+        deviceId: session.deviceId,
+        stopSignal: mediaStop!.signal,
+      });
+    } catch (cause) {
+      if (!stopped) refuseSend(threadId, cause, upload);
+      return;
+    }
+    if (stopped) return;
+    // Checked again: the room may have changed during the upload.
+    if (!sendsEndToEnd(threadId)) {
+      refuseSend(threadId, new MediaRefused('unsupported', NOT_END_TO_END), upload);
+      return;
+    }
+    try {
+      const res = (await client.sendEvent(
+        threadId as any,
+        'm.room.message' as any,
+        content as any
+      )) as { event_id?: unknown } | undefined;
+      if (typeof res?.event_id === 'string' && res.event_id) {
+        const echoes = localEchoesByThread.get(threadId) ?? [];
+        echoes.push({
+          id: res.event_id,
+          sender: session.mxid,
+          ts: Date.now(),
+          type: 'm.room.message',
+          content,
+        });
+        localEchoesByThread.set(threadId, echoes);
+      }
+      reproject();
+    } catch (cause) {
+      console.warn('[matrix] encrypted photo send failed:', cause);
+      refuseSend(threadId, refused('send-failed'), upload);
+    }
+  };
 
   const relayVisibleEvent = async (
     threadId: string,
@@ -877,6 +1197,10 @@ export async function createMatrixMessaging(
     // defense-in-depth for any future non-skill caller.
     sendMedia: (threadId, upload) => {
       const targetRoom = snapshotsById.get(threadId);
+      if (mediaHooks && targetRoom?.encrypted) {
+        void sendEncryptedPhoto(threadId, upload);
+        return;
+      }
       if (!targetRoom || targetRoom.encrypted) {
         console.warn(
           '[matrix] media into encrypted or unprojected rooms is not supported yet — dropped'
@@ -1040,6 +1364,11 @@ export async function createMatrixMessaging(
     stop: () => {
       stopped = true;
       abortCrypto?.();
+      if (mediaStop) {
+        mediaStop.abort();
+        objectUrls.forEach((url) => URL.revokeObjectURL(url));
+        objectUrls.clear();
+      }
       client.removeAllListeners();
       client.stopClient();
     },
