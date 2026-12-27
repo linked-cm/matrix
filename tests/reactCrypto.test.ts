@@ -80,6 +80,17 @@ describe('useMatrixTransport crypto and room options', () => {
     expect(Object.keys(undef)).not.toContain('encryptedMedia');
   });
 
+  it('passes refreshDevicesBeforeSend through as given, and adds no key when it is left out', async () => {
+    for (const refreshDevicesBeforeSend of [true, false, { timeoutMs: 5000, onPending: () => {} }]) {
+      const given = await connectOnce({ refreshDevicesBeforeSend });
+      expect(given.refreshDevicesBeforeSend).toBe(refreshDevicesBeforeSend);
+    }
+    const left = await connectOnce({});
+    expect(Object.keys(left)).not.toContain('refreshDevicesBeforeSend');
+    const undef = await connectOnce({ refreshDevicesBeforeSend: undefined });
+    expect(Object.keys(undef)).not.toContain('refreshDevicesBeforeSend');
+  });
+
   it('control: hideLeftRooms other than true is not passed on', async () => {
     const left = await connectOnce({});
     for (const value of [false, null, 'true', 'false', 1, 0] as unknown[]) {
