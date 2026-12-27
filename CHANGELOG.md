@@ -1,5 +1,18 @@
 # @linked.cm/matrix
 
+## 3.5.0
+
+### Minor Changes
+
+- [#31](https://github.com/linked-cm/matrix/pull/31) [`149ef38`](https://github.com/linked-cm/matrix/commit/149ef38d39d9d9a81b3a1aa46465a0b16fd4527c) Thanks [@carlenmy](https://github.com/carlenmy)! - Add four opt-in options to `createMatrixMessaging` and `useMatrixTransport` for apps that manage encryption keys and devices:
+  
+  - `cryptoCallbacks`: passed to `createClient`, for example `getSecretStorageKey`.
+  - `cryptoDatabasePrefix`: a crypto store per person and device, passed to `initRustCrypto`.
+  - `onCrypto`: called once with the SDK's crypto API and `{ signal, mxid, deviceId }` after the first sync, to bootstrap cross-signing, secret storage and key backup. `signal` aborts when the transport stops.
+  - `hideLeftRooms`: leaves rooms out of spaces and threads when their own membership event is `leave` or `ban`.
+  
+  The crypto types are the package's own structural types, so its type files still never import matrix-js-sdk. With none of the options set, the client is created, started and projected exactly as in 3.4.0.
+
 ## 3.4.0
 
 ### Minor Changes
